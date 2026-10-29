@@ -54,6 +54,20 @@ public class XModemTransfer {
     // Trailer byte after an ACK/NAK that does not answer a data block (EOT and interleaved frames)
     // in windowed mode. The value is never interpreted, only consumed to keep the framing aligned.
     private static final byte WINDOW_ACK_FILLER = 0x00;
+    /**
+     * Windowed receive: how long the receiver waits for the next block header before answering what
+     * it already owes. A sender mid-window streams continuously (the next header is the byte right
+     * after the previous block), so only a finished window leaves a gap this long. Paid once per
+     * window; without it a partial final window would never be acknowledged.
+     */
+    private static final int ACK_FLUSH_QUIET_MS = 5;
+    /**
+     * Windowed send: how long a round keeps listening after the receiver has started answering.
+     * The receiver writes its window ACK and any NAKs back to back, so a gap this long means the
+     * round is over. Without it a partially acknowledged window would sit out the block timeout
+     * before the retransmission — 10 s of idle wire for a handful of rejected blocks.
+     */
+    private static final int RESPONSE_QUIET_MS = 5;
     private static final int MAX_RETRIES = 10;
     private static final int TIMEOUT_MS = 10000;
     private static final int HANDSHAKE_TIMEOUT_MS = 60000;
@@ -137,6 +151,36 @@ public class XModemTransfer {
      * session reads that echo.
      */
     private boolean windowedMode;
+
+    /**
+     * Windowed receive only: the cumulative block number this side still owes the sender, or -1
+     * when nothing is owed. Every accepted block updates it — the number is always the last block
+     * contiguously stored, never a later one that arrived out of order.
+     */
+    private int owedAck = -1;
+
+    /**
+     * Diagnostic: the block-header bytes this end rejected as garbage during the current receive.
+     * Kept so the "too many errors" abort can name what was actually on the line - a bare retry
+     * count says nothing about whether the noise was a stray handshake char, a leftover
+     * acknowledgement from an aborted session, or a desynchronised block body.
+     */
+    private final List<Integer> rejectedHeaders = new ArrayList<>();
+
+    /**
+     * The rejected headers as a short hex list for the abort message, empty when nothing was
+     * rejected.
+     */
+    private String rejectedHeaderDetail() {
+        if (rejectedHeaders.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(" (rejected headers:");
+        for (Integer header : rejectedHeaders) {
+            sb.append(' ').append(String.format("%02X", header));
+        }
+        return sb.append(')').toString();
+    }
 
     private static int defaultWindowBlocks() {
         Integer configured = Integer.getInteger("filesync.xmodem.window");
@@ -339,9 +383,11 @@ public class XModemTransfer {
 
     /**
      * Windowed send loop: up to {@link #windowBlocks} blocks go on the line back to back, then their
-     * numbered acknowledgements are read as a batch. The receiver ACKs in order, so the window's
-     * block numbers map every response to its block even when one acknowledgement is lost — the
-     * failure mode that makes an unnumbered pipelined ACK scheme unrecoverable.
+     * acknowledgement is read. The receiver answers cumulatively — one response covers the whole
+     * window it has stored — so the reverse direction carries one short frame per window instead of
+     * one per block. That matters because the reverse direction is the expensive one on a bridged
+     * link: measured over the hidlink bridge, four answers per window cost about a fifth of the
+     * forward throughput.
      *
      * <p>The block-boundary hook runs once per window instead of once per block: the receiver is
      * idle only after the whole window has been acknowledged, so that is the only safe interleave
@@ -410,6 +456,11 @@ public class XModemTransfer {
      * block not yet acknowledged: the receiver accepts blocks strictly in order, so any block after
      * a gap has already been rejected and must be resent. Duplicates that the receiver did accept
      * (the lost-ACK case) are answered with a duplicate ACK and never written twice.
+     *
+     * <p>A response is cumulative: its number says "everything up to this block is on disk", so one
+     * response may clear several packets. That is the whole point of the receiver's deferred
+     * acknowledgement — on a link where the reverse direction is expensive, four separate answers
+     * per window cost more than the data they cover.
      */
     private boolean sendWindow(List<byte[]> packets, int[] blockNumbers) throws IOException {
         int count = packets.size();
@@ -423,23 +474,24 @@ public class XModemTransfer {
             while (first < count && acknowledged[first]) {
                 first++;
             }
-            int sent = count - first;
             for (int i = first; i < count; i++) {
                 serialPort.write(packets.get(i));
             }
 
-            // Read one response per packet sent, and no more: the receiver answers every packet
-            // exactly once, so counting them keeps the round paced by the wire. Consuming
-            // whatever happens to be buffered instead lets a burst of NAKs from this round burn
-            // the retry budget in milliseconds, before the peer has even seen the retransmission.
+            // A cumulative answer means the round no longer has a predictable response count: one
+            // ACK can cover the window, and each rejected block adds a NAK on top of it. So the
+            // round ends when the receiver stops talking — a short quiet gap once something has
+            // arrived — rather than after a fixed number of responses. Before anything arrives the
+            // full block timeout still applies, so a genuinely lost window is not retried early.
             int answered = 0;
             long deadline = System.currentTimeMillis() + TIMEOUT_MS;
-            while (answered < sent && outstanding > 0) {
+            while (outstanding > 0) {
                 long remaining = deadline - System.currentTimeMillis();
                 if (remaining <= 0) {
                     break;
                 }
-                int control = readResponseByteConsumingFrames((int) remaining);
+                int wait = answered == 0 ? (int) remaining : (int) Math.min(remaining, RESPONSE_QUIET_MS);
+                int control = readResponseByteConsumingFrames(wait);
                 if (control < 0) {
                     break;
                 }
@@ -462,11 +514,21 @@ public class XModemTransfer {
                     break;
                 }
                 answered++;
-                int index = indexOfBlock(blockNumbers, number);
-                if (control == ACK && index >= 0 && !acknowledged[index]) {
-                    acknowledged[index] = true;
-                    outstanding--;
-                    firstBlockAckSeen = true;
+                if (control == ACK) {
+                    // Cumulative: the number is the last block the receiver has contiguously
+                    // stored, so every outstanding packet up to it is done. A number behind a
+                    // packet (the modular distance turns "behind" into a value ≥ 128) covers
+                    // nothing, which is how a stale ACK for an earlier window is ignored.
+                    for (int i = 0; i < count; i++) {
+                        if (acknowledged[i]) {
+                            continue;
+                        }
+                        if (((number - blockNumbers[i]) & 0xFF) < 128) {
+                            acknowledged[i] = true;
+                            outstanding--;
+                            firstBlockAckSeen = true;
+                        }
+                    }
                 }
             }
 
@@ -485,16 +547,6 @@ public class XModemTransfer {
             case SOH -> SOH_WINDOWED;
             default -> header;
         };
-    }
-
-    private static int indexOfBlock(int[] blockNumbers, int number) {
-        int masked = number & 0xFF;
-        for (int i = 0; i < blockNumbers.length; i++) {
-            if ((blockNumbers[i] & 0xFF) == masked) {
-                return i;
-            }
-        }
-        return -1;
     }
 
     private static byte[] buildPacket(byte[] block, int blockNumber, byte headerByte) {
@@ -550,6 +602,8 @@ public class XModemTransfer {
         // A transfer aborted right after a lone-'[' pushback must not leak its pushed-back byte
         // into the next transfer: this instance is reused across reconnects.
         pushedBackByte = -1;
+        owedAck = -1;
+        rejectedHeaders.clear();
         // Capture the port session this transfer runs on; loop heads abort when it changes.
         transferSessionEpoch = serialPort.currentEpoch();
 
@@ -600,7 +654,17 @@ public class XModemTransfer {
         try {
             while (true) {
                 assertSessionCurrent();
-                int header = readByteWithTimeout(TIMEOUT_MS);
+                // With an acknowledgement owed, the wait for the next header doubles as the
+                // decision point: a sender that is still inside its window has the header on the
+                // wire already, so a quiet beat here means the window ended. Answering immediately
+                // would put one response back on the line per block — exactly the reverse traffic
+                // this deferral exists to remove.
+                int header =
+                        readByteWithTimeout(owedAck >= 0 ? ACK_FLUSH_QUIET_MS : TIMEOUT_MS);
+                if (header < 0 && owedAck >= 0) {
+                    flushOwedAck();
+                    header = readByteWithTimeout(TIMEOUT_MS);
+                }
 
                 if (header == EOT) {
                     // End of transmission
@@ -646,8 +710,12 @@ public class XModemTransfer {
                     case SOH, SOH_WINDOWED -> blockSize = BLOCK_SIZE_128;
                     default -> {
                         retryCount++;
+                        if (rejectedHeaders.size() < 16) {
+                            rejectedHeaders.add(header);
+                        }
                         if (retryCount > MAX_RETRIES) {
-                            reportError("Too many errors, aborting transfer");
+                            reportError(
+                                    "Too many errors, aborting transfer" + rejectedHeaderDetail());
                             sendCancelIfSessionCurrent();
                             return -1;
                         }
@@ -767,19 +835,23 @@ public class XModemTransfer {
                     }
                     expectedBlockNumber++;
                     retryCount = 0;
-                    writeResponse(ACK, blockNum);
+                    boolean acked = acknowledgeBlock(blockNum);
                     totalBytesTransferred += blockSize;
                     reportProgress(
                             expectedBlockNumber - 1, expectedTotalBlocks, totalBytesTransferred);
-                    // Block boundary on the receive side: this side just ACKed, and the sender
-                    // will not write the next header until it has processed that ACK, so the
-                    // reverse direction is idle. Let a queued shared text jump the queue here.
-                    if (receiveBoundaryHook != null) {
+                    // Block boundary on the receive side: with the acknowledgement actually on the
+                    // line the sender will not write the next header until it has processed it, so
+                    // the reverse direction is idle. A deferred acknowledgement leaves the sender
+                    // streaming, and this is not a safe place for a queued shared text.
+                    if (acked && receiveBoundaryHook != null) {
                         receiveBoundaryHook.sendBetweenReceivedBlocks();
                     }
                 } else if (duplicate) {
-                    // Duplicate block, ACK but don't save
-                    writeResponse(ACK, blockNum);
+                    // A resend means the sender did not see an acknowledgement, so answer at once
+                    // with the highest block stored so far — never with the duplicate's own number,
+                    // which would tell the sender to resend everything above it.
+                    owedAck = expectedBlockNumber - 1;
+                    flushOwedAck();
                 } else {
                     // Out of sequence
                     writeResponse(NAK, blockNum);
@@ -970,6 +1042,33 @@ public class XModemTransfer {
             return;
         }
         serialPort.write(new byte[] {control, (byte) (blockNumber & 0xFF)});
+    }
+
+    /**
+     * Records that this block is stored and decides whether the sender may be told yet. In classic
+     * mode the answer is always now — a single byte back is what the old sender is waiting for. In
+     * windowed mode the acknowledgement is cumulative and deferred: it goes out when the block
+     * completes a window, or from the quiet-wait at the loop head once the sender has stopped.
+     *
+     * @return true when a response actually went on the line, which is the only moment the reverse
+     *     direction is free for an interleaved frame
+     */
+    private boolean acknowledgeBlock(int blockNumber) throws IOException {
+        owedAck = blockNumber;
+        if (!windowedMode || blockNumber % windowBlocks == 0) {
+            flushOwedAck();
+            return true;
+        }
+        return false;
+    }
+
+    /** Puts the owed cumulative acknowledgement on the line, if there is one. */
+    private void flushOwedAck() throws IOException {
+        if (owedAck < 0) {
+            return;
+        }
+        writeResponse(ACK, owedAck);
+        owedAck = -1;
     }
 
     private boolean sendBlock(byte[] block, int blockNumber, byte headerByte) throws IOException {

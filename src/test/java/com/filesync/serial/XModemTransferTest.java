@@ -1063,6 +1063,62 @@ class XModemTransferTest {
 
     @Test
     @Timeout(20)
+    void windowedSendTakesOneCumulativeAckForTheWholeWindow() throws IOException {
+        // The receiver answers once per window now: a single response naming block 4 clears blocks
+        // 1..4, so nothing is resent and the turn is over on the first response.
+        byte[] payload = new byte[5 * 4096];
+        Arrays.fill(payload, (byte) 0x44);
+        StagedSerialPortManager serialPort =
+                new StagedSerialPortManager(
+                        new byte[] {XModemTransfer.WINDOWED},
+                        List.of(
+                                new Stage(4, windowedAcks(4)),
+                                new Stage(5, windowedAcks(5)),
+                                new Stage(5, windowedEotAck())));
+
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        assertTrue(transfer.send(payload));
+
+        assertEquals(
+                5,
+                countDataPackets(serialPort.getWrites()),
+                "one cumulative ACK must clear the whole window without a re-send");
+    }
+
+    @Test
+    @Timeout(20)
+    void windowedSendResendsOnlyTheBlocksACumulativeAckLeftOut() throws IOException {
+        // The receiver stored up to block 2 and says so. Blocks 3 and 4 were rejected, so exactly
+        // those two go back on the line — the cumulative number is a watermark, not a hint.
+        byte[] payload = new byte[4 * 4096];
+        Arrays.fill(payload, (byte) 0x45);
+        StagedSerialPortManager serialPort =
+                new StagedSerialPortManager(
+                        new byte[] {XModemTransfer.WINDOWED},
+                        List.of(
+                                new Stage(4, windowedAcks(2)),
+                                new Stage(6, windowedAcks(4)),
+                                new Stage(6, windowedEotAck())));
+
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        assertTrue(transfer.send(payload));
+
+        List<Integer> numbers = new ArrayList<>();
+        for (byte[] write : serialPort.getWrites()) {
+            if (write.length > 4) {
+                numbers.add(write[1] & 0xFF);
+            }
+        }
+        assertEquals(
+                List.of(1, 2, 3, 4, 3, 4),
+                numbers,
+                "only the blocks the cumulative ACK did not cover may be resent");
+    }
+
+    @Test
+    @Timeout(20)
     void windowedSendIgnoresARepeatedAckForAnAlreadyAckedBlock() throws IOException {
         // An extra ACK for block 1 (the shape a duplicated response produces on a noisy line) must
         // not undo block 1's acknowledgement or make the sender resend it.
@@ -1182,20 +1238,24 @@ class XModemTransferTest {
         // would be framed differently from what the sender expects.
         byte[] first = blockOf(1);
         byte[] second = blockOf(2);
+        byte[] third = blockOf(3);
+        byte[] fourth = blockOf(4);
         ByteArrayOutputStream script = new ByteArrayOutputStream();
         appendPacket(script, XModemTransfer.SOH_WINDOWED, 1, first);
         appendPacket(script, XModemTransfer.SOH_WINDOWED, 2, second);
+        appendPacket(script, XModemTransfer.SOH_WINDOWED, 3, third);
+        appendPacket(script, XModemTransfer.SOH_WINDOWED, 4, fourth);
         script.write(XModemTransfer.EOT);
 
         RecordingTestSerialPortManager serialPort =
                 new RecordingTestSerialPortManager(script.toByteArray());
         XModemTransfer transfer = new XModemTransfer(serialPort);
 
-        byte[] payload = transfer.receive(2 * 128);
+        byte[] payload = transfer.receive(4 * 128);
 
-        assertArrayEquals(join(first, second), payload);
+        assertArrayEquals(join(first, second, third, fourth), payload);
         assertArrayEquals(
-                new byte[] {XModemTransfer.ACK, 1},
+                new byte[] {XModemTransfer.ACK, 4},
                 serialPort.getWrites().get(1),
                 "the block header alone must select numbered acknowledgements");
     }
@@ -1235,35 +1295,69 @@ class XModemTransferTest {
 
     @Test
     @Timeout(20)
-    void windowedReceiveAcksEveryBlockWithItsNumber() throws IOException {
+    void windowedReceiveAnswersAWholeWindowWithOneCumulativeAck() throws IOException {
+        // Four blocks fill one window, so the receiver owes exactly one answer and it names the
+        // last block it stored. Per-block replies are what this deferral exists to avoid: every
+        // extra response is forward throughput lost on a bridged link.
         byte[] first = blockOf(1);
         byte[] second = blockOf(2);
         byte[] third = blockOf(3);
+        byte[] fourth = blockOf(4);
         ByteArrayOutputStream script = new ByteArrayOutputStream();
         script.write(XModemTransfer.WINDOWED); // the sender's echo of our offer
         appendPacket(script, XModemTransfer.SOH_WINDOWED, 1, first);
         appendPacket(script, XModemTransfer.SOH_WINDOWED, 2, second);
         appendPacket(script, XModemTransfer.SOH_WINDOWED, 3, third);
+        appendPacket(script, XModemTransfer.SOH_WINDOWED, 4, fourth);
         script.write(XModemTransfer.EOT);
 
         RecordingTestSerialPortManager serialPort =
                 new RecordingTestSerialPortManager(script.toByteArray());
         XModemTransfer transfer = new XModemTransfer(serialPort);
 
-        byte[] payload = transfer.receive(3 * 128);
+        byte[] payload = transfer.receive(4 * 128);
 
-        assertNotNull(payload);
-        assertArrayEquals(join(first, second, third), payload);
+        assertArrayEquals(join(first, second, third, fourth), payload);
         List<byte[]> writes = serialPort.getWrites();
+        assertEquals(3, writes.size(), "window offer, one cumulative ACK, and the EOT answer");
+        assertArrayEquals(new byte[] {XModemTransfer.WINDOWED}, writes.get(0), "the window offer");
         assertArrayEquals(
-                new byte[] {XModemTransfer.WINDOWED}, writes.get(0), "the window offer");
-        assertArrayEquals(new byte[] {XModemTransfer.ACK, 1}, writes.get(1));
-        assertArrayEquals(new byte[] {XModemTransfer.ACK, 2}, writes.get(2));
-        assertArrayEquals(new byte[] {XModemTransfer.ACK, 3}, writes.get(3));
+                new byte[] {XModemTransfer.ACK, 4},
+                writes.get(1),
+                "one answer covers the window and names its last block");
         assertArrayEquals(
                 new byte[] {XModemTransfer.ACK, 0},
-                writes.get(writes.size() - 1),
+                writes.get(2),
                 "the EOT acknowledgement carries the framing filler");
+    }
+
+    @Test
+    @Timeout(20)
+    void windowedReceiveFlushesTheOwedAckWhenTheLineGoesQuiet() throws IOException {
+        // A partial final window: two blocks, then the sender stops because it is waiting for an
+        // answer. Nothing completes a window here, so the quiet wait at the loop head is the only
+        // thing that can release the transfer.
+        byte[] first = blockOf(1);
+        byte[] second = blockOf(2);
+        ByteArrayOutputStream before = new ByteArrayOutputStream();
+        appendPacket(before, XModemTransfer.SOH_WINDOWED, 1, first);
+        appendPacket(before, XModemTransfer.SOH_WINDOWED, 2, second);
+        ByteArrayOutputStream after = new ByteArrayOutputStream();
+        after.write(XModemTransfer.EOT);
+
+        GapSerialPortManager serialPort =
+                new GapSerialPortManager(before.toByteArray(), after.toByteArray(), 40);
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        byte[] payload = transfer.receive(2 * 128);
+
+        assertArrayEquals(join(first, second), payload);
+        List<byte[]> writes = serialPort.getWrites();
+        assertArrayEquals(new byte[] {XModemTransfer.WINDOWED}, writes.get(0), "the window offer");
+        assertArrayEquals(
+                new byte[] {XModemTransfer.ACK, 2},
+                writes.get(1),
+                "a finished window is answered without waiting for the next block");
     }
 
     @Test
@@ -1289,9 +1383,10 @@ class XModemTransferTest {
 
         assertArrayEquals(join(first, second, third), payload);
         assertEquals(
-                2,
-                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.ACK, 1}),
-                "the resent block is acknowledged again, so the sender stops resending it");
+                1,
+                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.ACK, 2}),
+                "the resend is answered at once with the highest block stored, not with the"
+                        + " duplicate's own number — that would make the sender resend block 2");
     }
 
     @Test
@@ -1530,6 +1625,81 @@ class XModemTransferTest {
             if (data.length > 4) {
                 packetsWritten++;
             }
+        }
+
+        @Override
+        public void clearInputBuffer() {
+            // Intentionally ignored in test.
+        }
+    }
+
+    /**
+     * Port manager whose input pauses between two scripted halves. The gap is what a deferred
+     * acknowledgement has to notice: the sender stopped mid-window and is waiting for an answer, so
+     * the receiver only learns that by the line going quiet.
+     */
+    private static final class GapSerialPortManager extends SerialPortManager {
+        private final ByteArrayInputStream before;
+        private final ByteArrayInputStream after;
+        private final long afterAvailableAt;
+        private final List<byte[]> writes = new CopyOnWriteArrayList<>();
+
+        private GapSerialPortManager(byte[] before, byte[] after, int gapMs) {
+            this.before = new ByteArrayInputStream(before);
+            this.after = new ByteArrayInputStream(after);
+            this.afterAvailableAt = System.currentTimeMillis() + gapMs;
+        }
+
+        List<byte[]> getWrites() {
+            return writes;
+        }
+
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+
+        @Override
+        public int available() {
+            if (before.available() > 0) {
+                return before.available();
+            }
+            return System.currentTimeMillis() >= afterAvailableAt ? after.available() : 0;
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (before.available() > 0) {
+                return before.read();
+            }
+            if (System.currentTimeMillis() >= afterAvailableAt) {
+                return after.read();
+            }
+            return -1;
+        }
+
+        @Override
+        public byte[] readExact(int length, int timeoutMs) throws IOException {
+            byte[] data = new byte[length];
+            int bytesRead = 0;
+            while (bytesRead < length) {
+                int read = read();
+                if (read < 0) {
+                    throw new IOException("gap before " + length + " bytes were available");
+                }
+                data[bytesRead++] = (byte) read;
+            }
+            return data;
+        }
+
+        @Override
+        public void write(int b) {
+            writes.add(new byte[] {(byte) b});
+        }
+
+        @Override
+        public void write(byte[] data) {
+            writes.add(data.clone());
         }
 
         @Override
