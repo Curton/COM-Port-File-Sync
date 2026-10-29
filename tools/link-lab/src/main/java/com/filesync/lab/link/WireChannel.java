@@ -31,6 +31,9 @@ public final class WireChannel implements AutoCloseable {
     private static final int READY_BYTES = 64 * 1024;
     private static final int PUMP_CHUNK = 16 * 1024;
 
+    /** Raw wire-order dump, off by default; see {@code -Dlinklab.hexdump=true}. */
+    private static final boolean WIRE_DUMP = Boolean.getBoolean("linklab.hexdump");
+
     private final Kind kind;
     private final Trace.Dir dir;
     private final Trace trace;
@@ -233,8 +236,22 @@ public final class WireChannel implements AutoCloseable {
         int surviving = faults.apply(data, off, len);
         byte[] src = surviving < 0 ? data : faults.scratch();
         int n = surviving < 0 ? len : surviving;
+        if (WIRE_DUMP && n > 0) {
+            // The wire order: what the schedule receives, in the order it receives it. The app
+            // side dumps show what each thread read, which is not the same sequence when two
+            // threads share one stream.
+            trace.log(Trace.Dir.WIRE, "WIRE " + kind + " " + dir.label() + " " + hex(src, off, n));
+        }
         schedule.offer(src, 0, n, extraDelayNanos);
         stats.onOffered(n);
+    }
+
+    private static String hex(byte[] data, int off, int len) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < len; i++) {
+            sb.append(String.format("%02X ", data[off + i]));
+        }
+        return sb.toString().trim();
     }
 
     private void pumpLoop() {

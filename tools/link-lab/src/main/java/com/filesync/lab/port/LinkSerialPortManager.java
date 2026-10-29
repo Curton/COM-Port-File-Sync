@@ -29,6 +29,18 @@ public final class LinkSerialPortManager extends SerialPortManager {
     private static final int DEFAULT_TIMEOUT_MS = 5000;
     private static final int POLL_INTERVAL_MS = 1;
 
+    /**
+     * Raw byte trace, off by default. Set {@code -Dlinklab.hexdump=true} to dump every byte the app
+     * writes and reads as hex lines; it is the only way to see what actually sat on the line when a
+     * protocol-level failure ("too many errors", "stray data") is the only symptom.
+     */
+    private static final boolean HEX_DUMP = Boolean.getBoolean("linklab.hexdump");
+
+    private static final int HEX_DUMP_CHUNK = 64;
+
+    private final StringBuilder hexOut = new StringBuilder();
+    private final StringBuilder hexIn = new StringBuilder();
+
     private final Trace trace;
     private final WireModel model;
     private final List<TamperRule> inboundRules;
@@ -238,22 +250,32 @@ public final class LinkSerialPortManager extends SerialPortManager {
 
     /** Not an override - the real manager only has the one-array form. */
     public void write(byte[] data, int off, int len) throws IOException {
+        dumpHex(hexOut, "OUT", data, off, len);
         requireOutbound().write(data, off, len);
     }
 
     @Override
     public void write(int b) throws IOException {
+        dumpHex(hexOut, "OUT", new byte[] {(byte) b}, 0, 1);
         requireOutbound().write(b);
     }
 
     @Override
     public int read(byte[] buffer) throws IOException {
-        return requireInbound().read(buffer, 0, buffer.length);
+        int n = requireInbound().read(buffer, 0, buffer.length);
+        if (n > 0) {
+            dumpHex(hexIn, "IN", buffer, 0, n);
+        }
+        return n;
     }
 
     @Override
     public int read() throws IOException {
-        return requireInbound().read();
+        int b = requireInbound().read();
+        if (b >= 0) {
+            dumpHex(hexIn, "IN", new byte[] {(byte) b}, 0, 1);
+        }
+        return b;
     }
 
     @Override
@@ -273,6 +295,7 @@ public final class LinkSerialPortManager extends SerialPortManager {
                 int toRead = Math.min(available, length - bytesRead);
                 int read = in.read(buffer, bytesRead, toRead);
                 if (read > 0) {
+                    dumpHex(hexIn, "IN", buffer, bytesRead, read);
                     bytesRead += read;
                     deadline = System.currentTimeMillis() + timeoutMs;
                 }
@@ -287,6 +310,8 @@ public final class LinkSerialPortManager extends SerialPortManager {
     public String readLine(int timeoutMs) throws IOException {
         InputStream in = requireInbound();
         java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        byte[] lineBytes = new byte[512];
+        int lineLength = 0;
         long startTime = System.currentTimeMillis();
 
         while (true) {
@@ -301,13 +326,57 @@ public final class LinkSerialPortManager extends SerialPortManager {
                 pollBriefly();
                 continue;
             }
+            if (lineLength == lineBytes.length) {
+                dumpHex(hexIn, "IN", lineBytes, 0, lineLength);
+                lineLength = 0;
+            }
+            lineBytes[lineLength++] = (byte) b;
             if (b == '\n') {
+                dumpHex(hexIn, "IN", lineBytes, 0, lineLength);
+                lineLength = 0;
                 return baos.toString(StandardCharsets.UTF_8.name());
             }
             if (b != '\r') {
                 baos.write(b);
             }
         }
+    }
+
+    /**
+     * Appends bytes to a hex trace and writes one line per {@link #HEX_DUMP_CHUNK} bytes. Each call
+     * flushes what it appended, so one line group belongs to one read or write call and the
+     * timestamps line up with the protocol events around them. The reading thread is part of the
+     * line: two threads share one inbound stream, and only the thread name tells the two apart.
+     */
+    private void dumpHex(StringBuilder buffer, String direction, byte[] data, int off, int len) {
+        if (!HEX_DUMP) {
+            return;
+        }
+        synchronized (buffer) {
+            for (int i = 0; i < len; i++) {
+                buffer.append(String.format("%02X ", data[off + i]));
+                if (buffer.length() >= HEX_DUMP_CHUNK * 3) {
+                    flushHex(buffer, direction);
+                }
+            }
+            if (buffer.length() > 0) {
+                flushHex(buffer, direction);
+            }
+        }
+    }
+
+    private void flushHex(StringBuilder buffer, String direction) {
+        trace.log(
+                Trace.Dir.WIRE,
+                "HEX "
+                        + portName
+                        + " "
+                        + direction
+                        + " "
+                        + Thread.currentThread().getName()
+                        + " "
+                        + buffer.toString().trim());
+        buffer.setLength(0);
     }
 
     @Override

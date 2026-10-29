@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.filesync.serial.SerialPortManager;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
@@ -21,13 +22,19 @@ import org.junit.jupiter.api.Timeout;
  */
 class SyncProtocolFileRenameTest {
 
-    /** Serves scripted frames for readLine and records everything sent. */
+    /**
+     * Serves scripted frames as raw bytes and records everything sent. The protocol reads the
+     * command stream byte by byte (so it can hand the line to an XMODEM session between two
+     * bytes), so the double serves bytes rather than whole lines.
+     */
     private static final class FakeSerialPort extends SerialPortManager {
-        private final Queue<String> inbox = new ConcurrentLinkedQueue<>();
+        private final Queue<Byte> inbox = new ConcurrentLinkedQueue<>();
         private final List<String> written = new ArrayList<>();
 
         void feedLine(String frame) {
-            inbox.add(frame);
+            for (byte b : (frame + "\n").getBytes(StandardCharsets.UTF_8)) {
+                inbox.add(b);
+            }
         }
 
         List<String> getWrittenLines() {
@@ -40,13 +47,14 @@ class SyncProtocolFileRenameTest {
         }
 
         @Override
-        public String readLine(int timeoutMs) {
-            return inbox.poll();
+        public int available() {
+            return inbox.size();
         }
 
         @Override
-        public int available() {
-            return inbox.isEmpty() ? 0 : 1;
+        public int read() {
+            Byte b = inbox.poll();
+            return b == null ? -1 : b & 0xFF;
         }
 
         @Override
@@ -103,7 +111,8 @@ class SyncProtocolFileRenameTest {
                 assertThrows(
                         IOException.class,
                         () -> protocol.sendFileRename("old.bin", "new.bin", 10L, 1L, "md5-abc"));
-        assertTrue(thrown.getMessage().contains("Timeout"), thrown.getMessage());
+        // A silent line ends in the port read timeout, the same way it does on a real port.
+        assertTrue(thrown.getMessage().contains("timeout"), thrown.getMessage());
     }
 
     @Test

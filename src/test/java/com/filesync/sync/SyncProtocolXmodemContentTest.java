@@ -250,19 +250,22 @@ class SyncProtocolXmodemContentTest {
     }
 
     /**
-     * A {@link SerialPortManager} stub with no real streams. {@link #readLine(int)} serves scripted
-     * frames; single-byte {@link #read()} throws to fail the XMODEM handshake read; {@link
-     * #write(int)} is intentionally <em>not</em> overridden so the base implementation throws
-     * because no output stream exists (failing the receive-side handshake write). {@link
-     * #available()} always reports data so the XMODEM read path is entered immediately.
+     * A {@link SerialPortManager} stub with no real streams. The scripted frames are served byte
+     * by byte - the command reader takes a frame apart byte by byte - and once they are gone the
+     * read throws, which is what breaks the XMODEM handshake read; {@link #write(int)} is
+     * intentionally <em>not</em> overridden so the base implementation throws because no output
+     * stream exists (failing the receive-side handshake write). {@link #available()} always
+     * reports data so the read paths are entered immediately.
      */
     private static final class FailingXmodemSerialPort extends SerialPortManager {
         private final AtomicBoolean open = new AtomicBoolean(true);
-        private final ConcurrentLinkedQueue<String> readLineQueue = new ConcurrentLinkedQueue<>();
+        private final ConcurrentLinkedQueue<Byte> readQueue = new ConcurrentLinkedQueue<>();
         private final List<String> written = new CopyOnWriteArrayList<>();
 
         void enqueueLine(String line) {
-            readLineQueue.add(line);
+            for (byte b : (line + "\n").getBytes(StandardCharsets.UTF_8)) {
+                readQueue.add(b);
+            }
         }
 
         List<String> getWrittenLines() {
@@ -291,16 +294,28 @@ class SyncProtocolXmodemContentTest {
 
         @Override
         public int read() throws IOException {
-            throw new IOException("simulated read failure");
+            Byte b = readQueue.poll();
+            if (b == null) {
+                throw new IOException("simulated read failure");
+            }
+            return b & 0xFF;
         }
 
         @Override
         public String readLine(int timeoutMs) throws IOException {
-            String s = readLineQueue.poll();
-            if (s == null) {
-                throw new IOException("no scripted line available");
+            StringBuilder line = new StringBuilder();
+            while (true) {
+                Byte b = readQueue.poll();
+                if (b == null) {
+                    throw new IOException("no scripted line available");
+                }
+                if (b == '\n') {
+                    return line.toString();
+                }
+                if (b != '\r') {
+                    line.append((char) (int) b);
+                }
             }
-            return s;
         }
 
         @Override

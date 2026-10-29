@@ -304,8 +304,14 @@ public class SerialPortManager {
     /** Get the number of bytes available to read */
     public int available() throws IOException {
         InputStream in = inputStream;
-        if (!isOpen() || in == null) {
-            return 0;
+        if (in == null) {
+            if (!isOpen()) {
+                return 0;
+            }
+            // The port claims to be open but has no stream: it can never carry a byte. Reporting
+            // "nothing available" would make a reader wait out its whole timeout on a line that
+            // is silent by construction - the port is broken, not busy.
+            throw new IOException("Serial port input stream is not available");
         }
         return in.available();
     }

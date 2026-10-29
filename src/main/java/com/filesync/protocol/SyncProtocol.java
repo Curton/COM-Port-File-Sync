@@ -10,6 +10,7 @@ import com.filesync.sync.FileChangeDetector;
 import com.filesync.util.IoUtil;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -28,6 +29,8 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Protocol for file synchronization commands over serial port. Handles message framing, command
@@ -38,6 +41,31 @@ public class SyncProtocol {
     // Flag to indicate XMODEM transfer is in progress
     // When true, the listener thread should not read from serial port
     private final AtomicBoolean xmodemInProgress = new AtomicBoolean(false);
+
+    // Guards the handover of the wire between the command reader and an XMODEM session. The
+    // reader takes a byte while holding it, and a session claims the wire while holding it too.
+    // Without the lock a reader that has just checked the ownership flag could still take the
+    // very byte the session is claiming the wire for - a single stolen byte desynchronises the
+    // block parser, because the header, the block number and the payload are consumed in order.
+    private final ReentrantLock lineHandover = new ReentrantLock();
+
+    // The thread that owns the command line: the one inside a synchronous exchange
+    // (waitForCommand, or a bare receiveCommand loop). Two rules hang off it: only the owner may
+    // read command frames while an XMODEM session holds the wire (the shared-text path announces
+    // its command and waits for the peer's acknowledgement inside that window - the
+    // acknowledgement is a command frame, not block data), and only the owner may read command
+    // frames while ANY synchronous exchange is running - otherwise the listener loop and the
+    // exchange race for each byte and the frame they both want is split between them.
+    private final AtomicReference<Thread> commandLineOwner = new AtomicReference<>(null);
+
+    // Bytes taken off the port but not yet framed into a complete line. Shared by every command
+    // reader, unlike a per-call buffer: when the line moves from one reader to another mid-frame
+    // (a synchronous exchange claims it while the listener is already inside a read), the bytes
+    // the previous reader consumed survive here, so the frame is neither split nor lost -
+    // whoever takes the newline byte assembles the whole line. Guarded by lineHandover, in the
+    // same critical section as the byte take itself so the buffer order always matches the wire
+    // order.
+    private final ByteArrayOutputStream pendingLine = new ByteArrayOutputStream();
 
     // Flag to indicate a synchronous command wait (waitForCommand, or a caller using
     // setAwaitingCommand around its own receiveCommand loop) is actively reading from the
@@ -133,6 +161,19 @@ public class SyncProtocol {
      * nothing there and only stops a fast-erroring driver from spinning the loop hot.
      */
     private static final long SILENT_SLICE_PAUSE_MS = 100;
+
+    /**
+     * Poll interval of the command reader. The reader polls instead of blocking in one long read,
+     * so it can notice that an XMODEM session took the line between two bytes.
+     */
+    private static final long COMMAND_READ_POLL_MS = 1;
+
+    /**
+     * Upper bound for the command reader's wait while an XMODEM session owns the line. The wait
+     * itself is not bounded by the command timeout - a long transfer must not make the reader
+     * give up - but a session that never clears its flag must not park the reader forever.
+     */
+    private static final long XMODEM_LINE_WAIT_CAP_MS = 10 * 60 * 1000;
 
     private final SerialPortManager serialPort;
     private final XModemTransfer xmodem;
@@ -291,10 +332,15 @@ public class SyncProtocol {
         return sb.toString();
     }
 
-    /** Receive and parse a command message */
+    /**
+     * Receive and parse a command message.
+     *
+     * <p>The reader polls the port instead of blocking in one long read, and it yields the line
+     * to an XMODEM session that owns it (see {@link #readCommandFrame}). Returns null when the
+     * line turned out not to carry a command frame.
+     */
     public Message receiveCommand() throws IOException {
-        String line = serialPort.readLine(timeoutMs);
-        return parseMessage(line);
+        return readCommandFrame(timeoutMs);
     }
 
     /**
@@ -305,10 +351,248 @@ public class SyncProtocol {
     public Message receiveCommand(int readTimeoutMs) throws IOException {
         serialPort.setReadTimeout(readTimeoutMs);
         try {
-            String line = serialPort.readLine(readTimeoutMs);
-            return parseMessage(line);
+            return readCommandFrame(readTimeoutMs);
         } finally {
             serialPort.setReadTimeout(timeoutMs);
+        }
+    }
+
+    /**
+     * Reads one command line and parses it.
+     *
+     * <p>The reader polls the port byte by byte instead of blocking in a single read, and it
+     * re-checks the line ownership before every byte. Two owners can take the wire away: an
+     * XMODEM session (every byte on the line belongs to that transfer - the block header, the
+     * block number and the payload are consumed in order, so a single byte taken by the command
+     * reader turns the whole transfer into a run of "unexpected header" NAKs until it aborts)
+     * and a synchronous exchange on another thread (the listener loop and a waitForCommand that
+     * race for the same frame split it between their two buffers, and the frame is lost to both
+     * - the response arrives, both readers take pieces of it, and the newline lands in whichever
+     * buffer cannot parse it). The checks therefore have to happen between two bytes, not only
+     * between two reads - a reader already blocked inside a line read cannot be preempted.
+     *
+     * <p>The line being assembled lives in the shared pending-line buffer, so a reader that
+     * yields mid-frame leaves its partial line behind for the owner to finish: the frame is
+     * delivered whole, to exactly one reader. The line itself is still read to its newline, so a
+     * frame split across several reads arrives intact and a frame preceded by garbage on the
+     * same line is still recovered by {@link #parseMessage} (the last complete frame wins).
+     *
+     * @return the parsed message, or null when the line turned out not to be a command frame or
+     *     when another thread's synchronous exchange owns the command stream
+     */
+    private Message readCommandFrame(int readTimeoutMs) throws IOException {
+        byte[][] completedLine = new byte[1][];
+        long deadline = System.currentTimeMillis() + readTimeoutMs;
+        long xmodemWaitStartedAt = -1;
+        while (true) {
+            if (mustYieldWire()) {
+                if (mustYieldCommandLine()) {
+                    // A synchronous exchange claimed the line while the session had the wire:
+                    // its owner is exempt from the session and reads the line itself. Stop
+                    // waiting and let the caller's loop re-evaluate.
+                    return null;
+                }
+                // The line belongs to an XMODEM session: take nothing from it and wait for the
+                // session to end. The wait is not bounded by the command timeout - a long
+                // transfer must not make the reader give up and then treat the transfer's bytes
+                // as its own.
+                long now = System.currentTimeMillis();
+                if (xmodemWaitStartedAt < 0) {
+                    xmodemWaitStartedAt = now;
+                } else if (now - xmodemWaitStartedAt > XMODEM_LINE_WAIT_CAP_MS) {
+                    throw new IOException("Read timeout");
+                }
+                pauseCommandRead();
+                continue;
+            }
+            if (xmodemWaitStartedAt >= 0) {
+                // The session ended: the wait it caused must not eat the command timeout.
+                deadline += System.currentTimeMillis() - xmodemWaitStartedAt;
+                xmodemWaitStartedAt = -1;
+            }
+            if (System.currentTimeMillis() > deadline) {
+                throw new IOException("Read timeout");
+            }
+            if (mustYieldCommandLine()) {
+                // A synchronous exchange on another thread owns the command stream: stop
+                // consuming mid-frame and hand what is left of the line - including the bytes
+                // already parked in the shared pending buffer - to that exchange's reader. The
+                // pause paces the listener loop, which cannot see this condition from outside
+                // and would otherwise spin on the available bytes.
+                pauseCommandRead();
+                return null;
+            }
+            int outcome = takeCommandByte(completedLine);
+            if (outcome == TAKE_NEWLINE) {
+                return parseMessage(new String(completedLine[0], StandardCharsets.UTF_8));
+            }
+            if (outcome < 0) {
+                // Nothing available yet, or the ownership flipped between the checks above and
+                // the take: loop and re-evaluate who owns the line.
+                continue;
+            }
+        }
+    }
+
+    /**
+     * True when the wire belongs to an XMODEM session that this thread does not own.
+     *
+     * <p>The owner of a synchronous exchange is exempt: the shared-text path announces its
+     * command and waits for the peer's acknowledgement while the XMODEM flag is already set,
+     * and that acknowledgement is a command frame rather than block data.
+     */
+    private boolean mustYieldWire() {
+        if (!xmodemInProgress.get()) {
+            return false;
+        }
+        return commandLineOwner.get() != Thread.currentThread();
+    }
+
+    /**
+     * True when a synchronous exchange on another thread owns the command stream. The listener
+     * loop and a synchronous wait both poll the same port; without this rule they race for each
+     * byte of the frame both want, split it between their buffers, and the frame is lost to
+     * both.
+     */
+    private boolean mustYieldCommandLine() {
+        Thread owner = commandLineOwner.get();
+        return owner != null && owner != Thread.currentThread();
+    }
+
+    /**
+     * Marks the calling thread as the owner of the command line for the duration of a synchronous
+     * exchange. Only the owner may read command frames while an XMODEM session holds the wire,
+     * and readers on other threads yield the command stream to it. The claim happens under the
+     * handover lock so it is atomic with the byte take: once the claim is visible, no other
+     * reader can pass its ownership check and take a byte - a frame cannot be split by a claim
+     * landing mid-take.
+     */
+    private void claimCommandLine() {
+        lineHandover.lock();
+        try {
+            commandLineOwner.set(Thread.currentThread());
+        } finally {
+            lineHandover.unlock();
+        }
+    }
+
+    /**
+     * Releases the command line. The compare-and-set keeps a late release from clearing a
+     * claim that another exchange has taken in the meantime.
+     */
+    private void releaseCommandLine() {
+        lineHandover.lock();
+        try {
+            commandLineOwner.compareAndSet(Thread.currentThread(), null);
+        } finally {
+            lineHandover.unlock();
+        }
+    }
+
+    /**
+     * Claims the wire for an XMODEM session. The handover lock makes the claim atomic with
+     * respect to the command reader: no byte can be taken by the reader in the gap between its
+     * ownership check and its read. A half-read line parked in the pending buffer dies here too:
+     * its remaining bytes arrive as block data and are consumed by the session, so the line can
+     * never complete - keeping the prefix would only glue stale bytes onto the first frame read
+     * after the session.
+     */
+    private void beginXmodemSession() {
+        lineHandover.lock();
+        try {
+            xmodemInProgress.set(true);
+            pendingLine.reset();
+        } finally {
+            lineHandover.unlock();
+        }
+    }
+
+    /** Releases the wire after an XMODEM session. */
+    private void endXmodemSession() {
+        lineHandover.lock();
+        try {
+            xmodemInProgress.set(false);
+        } finally {
+            lineHandover.unlock();
+        }
+    }
+
+    /** Outcome of {@link #takeCommandByte}: no byte was available on the port. */
+    private static final int TAKE_NOTHING = -1;
+
+    /** Outcome of {@link #takeCommandByte}: the wire belongs to another reader. */
+    private static final int TAKE_YIELD = -2;
+
+    /** Outcome of {@link #takeCommandByte}: the newline completed the pending line. */
+    private static final int TAKE_NEWLINE = -3;
+
+    /**
+     * Takes one byte for the command reader and appends it to the shared pending line. The port
+     * is polled rather than read blocking, so the caller can re-check the ownership flags
+     * between two bytes; a byte that is not there yet is reported as {@link #TAKE_NOTHING}
+     * instead of as an error.
+     *
+     * <p>The ownership check, the read, the append and - on the newline - the line handoff all
+     * happen under the handover lock, in one critical section. That closes both races a
+     * check-then-take sequence would leave open: a session or exchange that claims the wire
+     * cannot lose against a reader that has already passed its check, and two readers can never
+     * interleave their appends out of wire order or both parse the same line - the newline
+     * snapshot-and-reset is atomic with the byte take, so the completed line goes to exactly
+     * the reader that took its newline.
+     *
+     * <p>A port that cannot deliver bytes at all - closed, or open without a stream - fails
+     * right here instead of being waited out: the old line reader failed the same way, and a
+     * reader that polls a broken port only delays the session teardown by its whole timeout.
+     *
+     * @param completedLine receives the finished line's bytes when the outcome is {@link
+     *     #TAKE_NEWLINE}; the caller owns the array from then on
+     * @return the byte taken, or one of the {@code TAKE_} outcomes
+     */
+    private int takeCommandByte(byte[][] completedLine) throws IOException {
+        lineHandover.lock();
+        try {
+            if (mustYieldWire() || mustYieldCommandLine()) {
+                return TAKE_YIELD;
+            }
+            if (!serialPort.isOpen()) {
+                throw new IOException("Serial port is not open");
+            }
+            if (serialPort.available() > 0) {
+                int b = serialPort.read();
+                if (b >= 0) {
+                    b = b & 0xFF;
+                    if (b == '\n') {
+                        completedLine[0] = pendingLine.toByteArray();
+                        pendingLine.reset();
+                        return TAKE_NEWLINE;
+                    }
+                    if (b != '\r') {
+                        pendingLine.write(b);
+                    }
+                    return b;
+                }
+            }
+        } catch (IOException e) {
+            if (!serialPort.isOpen()) {
+                throw new IOException("Serial port closed during read", e);
+            }
+            // The port is open but could not hand out the byte it reported: it is broken, not
+            // busy. Waiting out the command timeout on it would only delay the teardown.
+            throw e;
+        } finally {
+            lineHandover.unlock();
+        }
+        pauseCommandRead();
+        return TAKE_NOTHING;
+    }
+
+    /** One poll interval between two command reads. */
+    private static void pauseCommandRead() throws IOException {
+        try {
+            Thread.sleep(COMMAND_READ_POLL_MS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Read interrupted", e);
         }
     }
 
@@ -417,11 +701,11 @@ public class SyncProtocol {
         waitForCommand(CMD_ACK);
 
         // Send manifest data via XMODEM
-        xmodemInProgress.set(true);
+        beginXmodemSession();
         try {
             xmodem.send(compressed);
         } finally {
-            xmodemInProgress.set(false);
+            endXmodemSession();
         }
     }
 
@@ -594,13 +878,13 @@ public class SyncProtocol {
                 announcement.announce();
                 waitForCommand(CMD_ACK);
 
-                xmodemInProgress.set(true);
+                beginXmodemSession();
                 xmodemPhase = true;
                 boolean success;
                 try {
                     success = xmodem.send(payload);
                 } finally {
-                    xmodemInProgress.set(false);
+                    endXmodemSession();
                 }
                 if (success) {
                     return null;
@@ -622,7 +906,7 @@ public class SyncProtocol {
                 } catch (IOException ignored) {
                 }
                 try {
-                    serialPort.clearInputBuffer();
+                    clearInputBuffer();
                 } catch (IOException ignored) {
                 }
                 break;
@@ -952,7 +1236,7 @@ public class SyncProtocol {
                 new File(existing.getParentFile(), "." + existing.getName() + PARTIAL_SUFFIX);
         long stagedBytes;
         try {
-            xmodemInProgress.set(true);
+            beginXmodemSession();
             try (OutputStream stage = new BufferedOutputStream(new FileOutputStream(stageFile))) {
                 stagedBytes = xmodem.receiveInto(expectedSize, stage);
             }
@@ -962,7 +1246,7 @@ public class SyncProtocol {
                             stageFile, existing, compressed, lastModified, baseSize, finalSize);
             throw appendReceiveFailure(relativePath, e.getMessage(), saved, e);
         } finally {
-            xmodemInProgress.set(false);
+            endXmodemSession();
         }
 
         if (stagedBytes != expectedSize) {
@@ -1278,12 +1562,12 @@ public class SyncProtocol {
             BatchTransferSession.WriteFailureHandler failureHandler,
             BatchTransferSession.EntryConfirmationListener confirmationListener)
             throws IOException {
-        xmodemInProgress.set(true);
+        beginXmodemSession();
         byte[] batch;
         try {
             batch = xmodem.receive(expectedSize);
         } finally {
-            xmodemInProgress.set(false);
+            endXmodemSession();
         }
         if (batch == null) {
             throw xmodemReceiveFailure(
@@ -1606,7 +1890,7 @@ public class SyncProtocol {
                 new File(targetFile.getParentFile(), "." + targetFile.getName() + PARTIAL_SUFFIX);
         long stagedBytes;
         try {
-            xmodemInProgress.set(true);
+            beginXmodemSession();
             try (OutputStream stage = new BufferedOutputStream(new FileOutputStream(stageFile))) {
                 stagedBytes = xmodem.receiveInto(expectedSize, stage);
             }
@@ -1615,7 +1899,7 @@ public class SyncProtocol {
             throw new IOException(
                     interruptedTransferMessage(relativePath, e.getMessage(), saved), e);
         } finally {
-            xmodemInProgress.set(false);
+            endXmodemSession();
         }
 
         if (stagedBytes != expectedSize) {
@@ -1926,19 +2210,19 @@ public class SyncProtocol {
             String cancelMessage,
             String failureMessagePrefix)
             throws IOException {
-        xmodemInProgress.set(true);
+        beginXmodemSession();
         byte[] data;
         try {
             data = xmodem.receive(expectedSize);
         } finally {
-            xmodemInProgress.set(false);
+            endXmodemSession();
         }
         if (data == null) {
             if (clearInputBufferOnFailure) {
                 // Best-effort recovery: clear any stale bytes so they cannot corrupt the next
                 // command frame.
                 try {
-                    serialPort.clearInputBuffer();
+                    clearInputBuffer();
                 } catch (IOException ignored) {
                     // A cleanup failure is not worth hiding the transfer failure behind.
                 }
@@ -1964,7 +2248,7 @@ public class SyncProtocol {
      */
     private void sendXmodemPayload(
             byte[] payload, String cancelMessage, String failureMessagePrefix) throws IOException {
-        xmodemInProgress.set(true);
+        beginXmodemSession();
         try {
             boolean success = xmodem.send(payload);
             if (!success) {
@@ -1976,7 +2260,7 @@ public class SyncProtocol {
                         new IOException(failureMessagePrefix + " (" + detail + ")"), cancelMessage);
             }
         } finally {
-            xmodemInProgress.set(false);
+            endXmodemSession();
         }
     }
 
@@ -2020,9 +2304,20 @@ public class SyncProtocol {
         }
     }
 
-    /** Drain any buffered serial input; used to resync the stream after an aborted transfer. */
+    /**
+     * Drain any buffered serial input; used to resync the stream after an aborted transfer. The
+     * half-read line parked in the shared pending buffer goes with it - it belongs to the
+     * abandoned exchange, and a fresh reader must not inherit its bytes. Both happen under the
+     * handover lock so a concurrent reader cannot slip a byte between the two clears.
+     */
     public void clearInputBuffer() throws IOException {
-        serialPort.clearInputBuffer();
+        lineHandover.lock();
+        try {
+            pendingLine.reset();
+            serialPort.clearInputBuffer();
+        } finally {
+            lineHandover.unlock();
+        }
     }
 
     /** Notify peer that a sync was cancelled. */
@@ -2144,7 +2439,7 @@ public class SyncProtocol {
             // The link is broken anyway; the retry (or its failure) surfaces it.
         }
         try {
-            serialPort.clearInputBuffer();
+            clearInputBuffer();
         } catch (IOException ignored) {
             // Stale bytes are also skipped by the frame resync on the next read.
         }
@@ -2215,6 +2510,7 @@ public class SyncProtocol {
 
         long startTime = System.currentTimeMillis();
         awaitingCommand.set(true);
+        claimCommandLine();
         try {
             while (System.currentTimeMillis() - startTime < timeoutMs) {
                 Message msg = receiveCommand();
@@ -2247,6 +2543,7 @@ public class SyncProtocol {
             throw new IOException(
                     "Timeout waiting for rename acknowledgment: " + fromPath + " -> " + toPath);
         } finally {
+            releaseCommandLine();
             awaitingCommand.set(false);
         }
     }
@@ -2299,7 +2596,7 @@ public class SyncProtocol {
      */
     public String receiveSharedTextData(boolean wasCompressed, int expectedDataLength)
             throws IOException {
-        xmodemInProgress.set(true);
+        beginXmodemSession();
         try {
             sendAck();
             byte[] payload = xmodem.receive(expectedDataLength);
@@ -2315,7 +2612,7 @@ public class SyncProtocol {
             byte[] decoded = CompressionUtil.decompressIfNeeded(payload, wasCompressed);
             return new String(decoded, StandardCharsets.UTF_8);
         } finally {
-            xmodemInProgress.set(false);
+            endXmodemSession();
         }
     }
 
@@ -2341,7 +2638,7 @@ public class SyncProtocol {
             throws IOException {
         CompressionUtil.CompressedData payload =
                 CompressionUtil.compressIfBeneficial(SHARED_TEXT_TRANSFER_NAME, textBytes);
-        xmodemInProgress.set(true);
+        beginXmodemSession();
         // The pending slot still holds this text until the transfer succeeds; keep the
         // between-blocks hook from re-sending it inline in parallel.
         interleaveSuppressed.set(true);
@@ -2359,7 +2656,7 @@ public class SyncProtocol {
                     "Failed to send shared text");
         } finally {
             interleaveSuppressed.set(false);
-            xmodemInProgress.set(false);
+            endXmodemSession();
         }
     }
 
@@ -2540,6 +2837,7 @@ public class SyncProtocol {
      */
     public Message waitForCommand(String expectedCommand) throws IOException {
         awaitingCommand.set(true);
+        claimCommandLine();
         try {
             long startTime = System.currentTimeMillis();
             while (System.currentTimeMillis() - startTime < timeoutMs) {
@@ -2554,6 +2852,7 @@ public class SyncProtocol {
             }
             throw new IOException("Timeout waiting for command: " + expectedCommand);
         } finally {
+            releaseCommandLine();
             awaitingCommand.set(false);
         }
     }
@@ -2573,6 +2872,7 @@ public class SyncProtocol {
             return waitForCommand(expectedCommand);
         }
         awaitingCommand.set(true);
+        claimCommandLine();
         try {
             long startTime = System.currentTimeMillis();
             long lastActivity = startTime;
@@ -2623,6 +2923,7 @@ public class SyncProtocol {
                 lastActivity = System.currentTimeMillis();
             }
         } finally {
+            releaseCommandLine();
             awaitingCommand.set(false);
         }
     }
@@ -2737,17 +3038,24 @@ public class SyncProtocol {
     /**
      * Set the awaiting-command flag. Used by callers that perform synchronous serial reads via bare
      * {@link #receiveCommand()} loops (rather than {@link #waitForCommand}) so the listener loop
-     * pauses for the duration of their exchange.
+     * pauses for the duration of their exchange. Claiming the command line for the calling
+     * thread is part of the contract: those loops are synchronous exchanges too, and without the
+     * claim the listener loop would keep racing them for the response bytes.
      */
     public void setAwaitingCommand(boolean value) {
         awaitingCommand.set(value);
+        if (value) {
+            claimCommandLine();
+        } else {
+            releaseCommandLine();
+        }
     }
 
     /**
      * Reset XMODEM in-progress flag. Called after sync completes to ensure heartbeats can resume.
      */
     public void resetXmodemInProgress() {
-        xmodemInProgress.set(false);
+        endXmodemSession();
     }
 
     /**
@@ -2759,7 +3067,14 @@ public class SyncProtocol {
      * race-safe — a late worker's own finally merely re-clears the same flags.
      */
     public void resetSessionState() {
-        xmodemInProgress.set(false);
+        endXmodemSession();
+        lineHandover.lock();
+        try {
+            commandLineOwner.set(null);
+            pendingLine.reset();
+        } finally {
+            lineHandover.unlock();
+        }
         awaitingCommand.set(false);
         interleaveSuppressed.set(false);
         stashedMessages.clear();

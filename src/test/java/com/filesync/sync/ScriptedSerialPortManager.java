@@ -4,6 +4,7 @@ import com.filesync.serial.SerialPortManager;
 import com.filesync.serial.XModemTransfer;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -12,32 +13,32 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A {@link SerialPortManager} that never touches real hardware: it serves scripted protocol frames
- * from a queue for {@link #readLine(int)}, captures outbound {@link #writeLine(String)} calls, and
- * can be flipped into a mode where {@link #readLine(int)} throws to simulate a communication
- * failure. {@link #available()} reflects whether a frame is queued (or whether a failure is staged)
- * so the manager's listen-loop {@code hasData()} gating works.
+ * from a byte queue, captures outbound {@link #writeLine(String)} calls, and can be flipped into a
+ * mode where a read throws to simulate a communication failure. {@link #available()} reflects
+ * whether a byte is queued (or whether a failure is staged) so the manager's listen-loop
+ * {@code hasData()} gating works.
  *
- * <p>A separate byte-level inbox backs {@link #read()} and {@link #readExact(int, int)} so XMODEM
- * transfers can be scripted alongside control frames; {@link #failByteReads()} flips the byte-read
- * path into a failure mode to unwind an in-progress XMODEM send quickly.
+ * <p>The queue holds bytes, not lines: the command reader takes a frame apart byte by byte (it
+ * has to be able to hand the wire back to a transfer between two bytes), so a scripted frame is
+ * queued the way it goes over the wire - the frame text plus its newline. XMODEM blocks and
+ * command frames share that one queue, exactly like on a real line.
  */
 class ScriptedSerialPortManager extends SerialPortManager {
     private final AtomicBoolean open = new AtomicBoolean(true);
     private volatile String portName;
-    private final ConcurrentLinkedQueue<String> inbox = new ConcurrentLinkedQueue<>();
-    private final ConcurrentLinkedQueue<Byte> byteInbox = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<Byte> inbox = new ConcurrentLinkedQueue<>();
     private final List<String> written = new CopyOnWriteArrayList<>();
     private volatile boolean readLineThrows;
     private volatile boolean readLineTimesOut;
     private volatile boolean byteReadThrows;
 
     void feedLine(String frame) {
-        inbox.add(frame);
+        feedBytes((frame + "\n").getBytes(StandardCharsets.UTF_8));
     }
 
     void feedBytes(byte[] data) {
         for (byte b : data) {
-            byteInbox.add(b);
+            inbox.add(b);
         }
     }
 
@@ -46,8 +47,8 @@ class ScriptedSerialPortManager extends SerialPortManager {
     }
 
     /**
-     * Makes {@link #readLine(int)} throw the same "Read timeout" IOException the real serial port
-     * throws when a peer stops responding, so read-timeout recovery paths can be exercised.
+     * Makes the read throw the same "Read timeout" IOException the real serial port throws when
+     * a peer stops responding, so read-timeout recovery paths can be exercised.
      */
     void causeReadTimeout() {
         readLineTimesOut = true;
@@ -91,7 +92,7 @@ class ScriptedSerialPortManager extends SerialPortManager {
         if (readLineThrows || readLineTimesOut || byteReadThrows) {
             return 1;
         }
-        return (inbox.isEmpty() && byteInbox.isEmpty()) ? 0 : 1;
+        return inbox.isEmpty() ? 0 : 1;
     }
 
     @Override
@@ -102,7 +103,27 @@ class ScriptedSerialPortManager extends SerialPortManager {
         if (readLineTimesOut) {
             throw new IOException("Read timeout");
         }
-        return inbox.poll();
+        StringBuilder line = new StringBuilder();
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            Byte b = inbox.poll();
+            if (b == null) {
+                try {
+                    Thread.sleep(1);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while reading scripted bytes", e);
+                }
+                continue;
+            }
+            if (b == '\n') {
+                return line.toString();
+            }
+            if (b != '\r') {
+                line.append((char) (int) b);
+            }
+        }
+        throw new IOException("Read timeout");
     }
 
     @Override
@@ -110,7 +131,13 @@ class ScriptedSerialPortManager extends SerialPortManager {
         if (byteReadThrows) {
             throw new IOException("simulated byte-read failure");
         }
-        Byte b = byteInbox.poll();
+        if (readLineThrows) {
+            throw new IOException("simulated communication loss");
+        }
+        if (readLineTimesOut) {
+            throw new IOException("Read timeout");
+        }
+        Byte b = inbox.poll();
         return b == null ? -1 : (b & 0xFF);
     }
 
@@ -120,17 +147,20 @@ class ScriptedSerialPortManager extends SerialPortManager {
         int bytesRead = 0;
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (bytesRead < length && System.currentTimeMillis() < deadline) {
-            int b = read();
-            if (b < 0) {
+            if (byteReadThrows) {
+                throw new IOException("simulated byte-read failure");
+            }
+            Byte b = inbox.poll();
+            if (b == null) {
                 try {
                     Thread.sleep(5);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    throw new IOException("Interrupted while reading scripted bytes");
+                    throw new IOException("Interrupted while reading scripted bytes", e);
                 }
                 continue;
             }
-            data[bytesRead++] = (byte) b;
+            data[bytesRead++] = (byte) (int) b;
         }
         if (bytesRead < length) {
             throw new IOException(
