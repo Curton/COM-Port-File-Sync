@@ -4,8 +4,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -25,13 +27,14 @@ public class XModemTransfer {
     public static final byte NAK = 0x15; // Negative Acknowledge
     public static final byte CAN = 0x18; // Cancel
     public static final byte C = 0x43; // 'C' for CRC mode
+
     /**
      * Receiver's windowed-mode offer ('W'), sent instead of 'C' when this end can accept a block
      * window. A sender that understands it echoes 'W' back and then streams up to {@link
      * #windowBlocks} blocks before reading their numbered acknowledgements; a sender that does not
-     * understand it ignores the byte, and the receiver falls back to 'C' on its next offer cycle.
-     * A windowed receiver answers every ACK/NAK with a second block-number byte, which is what
-     * lets the sender keep its window aligned when one acknowledgement is lost.
+     * understand it ignores the byte, and the receiver falls back to 'C' on its next offer cycle. A
+     * windowed receiver answers every ACK/NAK with a second block-number byte, which is what lets
+     * the sender keep its window aligned when one acknowledgement is lost.
      */
     public static final byte WINDOWED = 0x57;
 
@@ -47,13 +50,16 @@ public class XModemTransfer {
     private static final int BLOCK_SIZE_4K = 4096; // XMODEM-4K block size
     private static final int BLOCK_SIZE_128 = 128; // Standard XMODEM block size
     // Pipelined mode: up to this many blocks are written back to back before their acknowledgements
-    // are read, which turns one round trip per block into one per window. Capped at 8 so the
-    // receiver's driver buffer never carries more than ~32 KB of unread lead.
+    // are read, which turns one round trip per block into one per window. Capped at 8 so one
+    // window's unread lead stays near 32 KB; with the send-ahead below, at most two windows are
+    // ever outstanding, so the whole in-flight lead stays under ~64 KB — well inside what the
+    // receiver drains block by block while the transport applies its own backpressure.
     private static final int DEFAULT_WINDOW_BLOCKS = 4;
     private static final int MAX_WINDOW_BLOCKS = 8;
     // Trailer byte after an ACK/NAK that does not answer a data block (EOT and interleaved frames)
     // in windowed mode. The value is never interpreted, only consumed to keep the framing aligned.
     private static final byte WINDOW_ACK_FILLER = 0x00;
+
     /**
      * Windowed receive: how long the receiver waits for the next block header before answering what
      * it already owes. A sender mid-window streams continuously (the next header is the byte right
@@ -61,13 +67,28 @@ public class XModemTransfer {
      * window; without it a partial final window would never be acknowledged.
      */
     private static final int ACK_FLUSH_QUIET_MS = 5;
+
     /**
-     * Windowed send: how long a round keeps listening after the receiver has started answering.
-     * The receiver writes its window ACK and any NAKs back to back, so a gap this long means the
-     * round is over. Without it a partially acknowledged window would sit out the block timeout
-     * before the retransmission — 10 s of idle wire for a handful of rejected blocks.
+     * Windowed send: how many windows may be unacknowledged on the line at once. Two is the whole
+     * send-ahead - while the oldest window waits for its answer, the next window's blocks stream
+     * out, so the reverse-path latency of the acknowledgement is hidden behind forward traffic
+     * instead of idling the sender. More windows would only deepen the go-back-N penalty when a
+     * block really is lost: the receiver discards everything after a gap, so every extra window in
+     * flight is more frames to resend.
      */
-    private static final int RESPONSE_QUIET_MS = 5;
+    private static final int INFLIGHT_WINDOWS = 2;
+
+    /**
+     * Windowed send: how long a round keeps listening once the receiver has started rejecting. The
+     * receiver writes one NAK per block it dropped, back to back, so a gap this long means the
+     * burst is over — and the round must end there, because the go-back-N resend already covers
+     * every block the burst named and an unread tail would be mistaken for a fresh rejection.
+     *
+     * <p>Deliberately not used before the first NAK: while the receiver has said nothing, a gap
+     * this long is the normal shape of a late answer, not a loss.
+     */
+    private static final int NAK_BURST_QUIET_MS = 5;
+
     private static final int MAX_RETRIES = 10;
     private static final int TIMEOUT_MS = 10000;
     private static final int HANDSHAKE_TIMEOUT_MS = 60000;
@@ -382,67 +403,106 @@ public class XModemTransfer {
     }
 
     /**
-     * Windowed send loop: up to {@link #windowBlocks} blocks go on the line back to back, then their
-     * acknowledgement is read. The receiver answers cumulatively — one response covers the whole
-     * window it has stored — so the reverse direction carries one short frame per window instead of
-     * one per block. That matters because the reverse direction is the expensive one on a bridged
-     * link: measured over the hidlink bridge, four answers per window cost about a fifth of the
-     * forward throughput.
+     * Windowed send loop with bounded send-ahead: up to {@link #INFLIGHT_WINDOWS} windows may be
+     * unacknowledged on the line at once, so the acknowledgement for the oldest window travels the
+     * reverse path while the next window's blocks are still streaming out.
      *
-     * <p>The block-boundary hook runs once per window instead of once per block: the receiver is
-     * idle only after the whole window has been acknowledged, so that is the only safe interleave
-     * point.
+     * <p>That overlap is the point. Measured over the hidlink bridge, one acknowledgement takes 111
+     * ms on average and 390 ms in the tail — the host starves its IN tokens while OUT URBs hang, so
+     * reverse frames squeeze through a 50 ms guaranteed hole or wait for a 300 ms watchdog kick. A
+     * window's own blocks take about that long to stream, so a sender that stops to wait after
+     * every window idles the forward path for the whole round trip; with one window of send-ahead
+     * the wait disappears into the next window's streaming time and the forward leg runs at the
+     * wire rate instead of at the acknowledgement's mercy.
+     *
+     * <p>The receiver answers cumulatively — one response covers the whole run it has stored — so
+     * the reverse direction carries one short frame per window instead of one per block, and the
+     * sender tracks coverage per block across the whole in-flight queue rather than per window.
+     *
+     * <p>The block-boundary hook runs once per retired window instead of once per block: the
+     * receiver is provably at a block boundary only after a window's acknowledgements covered it.
      */
     private boolean sendInWindows(byte[] data) throws IOException {
         int dataOffset = 0;
         int blockNumber = 1;
         int totalBlocks = estimateTotalBlocks(data.length);
         boolean interleaveDisabled = false;
+        Deque<SendWindow> inFlight = new ArrayDeque<>();
 
-        while (dataOffset < data.length) {
+        while (dataOffset < data.length || !inFlight.isEmpty()) {
             assertSessionCurrent();
-            List<byte[]> packets = new ArrayList<>(windowBlocks);
-            int[] blockNumbers = new int[windowBlocks];
-            int[] payloadBytes = new int[windowBlocks];
-            int count = 0;
 
-            while (count < windowBlocks && dataOffset < data.length) {
-                int remaining = data.length - dataOffset;
-                BlockFormat format = selectBlockFormat(remaining);
-                int bytesToCopy = Math.min(remaining, format.size());
-                byte[] block = new byte[format.size()];
-                System.arraycopy(data, dataOffset, block, 0, bytesToCopy);
-                Arrays.fill(block, bytesToCopy, block.length, PADDING);
+            // Fill: stream new windows while the in-flight budget allows. The oldest window's
+            // acknowledgement is still in flight while these blocks go out.
+            while (dataOffset < data.length && inFlight.size() < INFLIGHT_WINDOWS) {
+                List<byte[]> packets = new ArrayList<>(windowBlocks);
+                int[] blockNumbers = new int[windowBlocks];
+                int[] payloadBytes = new int[windowBlocks];
+                int count = 0;
 
-                packets.add(
-                        buildPacket(block, blockNumber, windowedHeader(format.header())));
-                blockNumbers[count] = blockNumber;
-                payloadBytes[count] = bytesToCopy;
-                dataOffset += bytesToCopy;
-                blockNumber++;
-                count++;
+                while (count < windowBlocks && dataOffset < data.length) {
+                    int remaining = data.length - dataOffset;
+                    BlockFormat format = selectBlockFormat(remaining);
+                    int bytesToCopy = Math.min(remaining, format.size());
+                    byte[] block = new byte[format.size()];
+                    System.arraycopy(data, dataOffset, block, 0, bytesToCopy);
+                    Arrays.fill(block, bytesToCopy, block.length, PADDING);
+
+                    packets.add(buildPacket(block, blockNumber, windowedHeader(format.header())));
+                    blockNumbers[count] = blockNumber;
+                    payloadBytes[count] = bytesToCopy;
+                    dataOffset += bytesToCopy;
+                    blockNumber++;
+                    count++;
+                }
+
+                SendWindow window = new SendWindow(packets, blockNumbers, payloadBytes, count);
+                for (byte[] packet : packets) {
+                    serialPort.write(packet);
+                }
+                window.roundStartedAt = System.currentTimeMillis();
+                inFlight.add(window);
             }
 
-            if (!sendWindow(packets, blockNumbers)) {
-                if (!cancelSignalled) {
-                    reportError(
-                            "Failed to send block "
-                                    + blockNumbers[0]
-                                    + " after "
-                                    + MAX_RETRIES
-                                    + " retries");
-                }
+            // Drain: collect responses until the oldest window is covered, the peer cancels, or
+            // that window's own block timeout asks for a retransmission.
+            SendWindow head = inFlight.peek();
+            if (!collectWindowResponses(inFlight)) {
                 return false;
             }
-
-            // Report progress block by block even though the ACKs arrived as a batch, so the UI
-            // and the batch meter keep their per-block granularity.
-            for (int i = 0; i < count; i++) {
-                totalBytesTransferred += payloadBytes[i];
-                reportProgress(blockNumbers[i], totalBlocks, totalBytesTransferred);
+            if (head.outstanding > 0) {
+                // NAK, torn response or block timeout: go back to N. The receiver discards
+                // blocks that arrive after a gap, so the retransmission spans the whole
+                // in-flight queue, not just the window the loss was noticed in.
+                if (!resendFromFirstUnacked(inFlight)) {
+                    if (!cancelSignalled) {
+                        int firstUnacked = 0;
+                        while (head.acknowledged[firstUnacked]) {
+                            firstUnacked++;
+                        }
+                        reportError(
+                                "Failed to send block "
+                                        + head.blockNumbers[firstUnacked]
+                                        + " after "
+                                        + MAX_RETRIES
+                                        + " retries");
+                    }
+                    return false;
+                }
+                continue;
             }
 
-            if (blockBoundaryHook != null && !interleaveDisabled && dataOffset < data.length) {
+            // The oldest window is covered: retire it and report progress block by block, so the
+            // UI and the batch meter keep their per-block granularity even though the answers
+            // arrived as a batch.
+            SendWindow done = inFlight.poll();
+            for (int i = 0; i < done.count; i++) {
+                totalBytesTransferred += done.payloadBytes[i];
+                reportProgress(done.blockNumbers[i], totalBlocks, totalBytesTransferred);
+            }
+
+            boolean moreToCome = dataOffset < data.length || !inFlight.isEmpty();
+            if (blockBoundaryHook != null && !interleaveDisabled && moreToCome) {
                 if (blockBoundaryHook.sendBetweenBlocks() == InterleaveResult.FAILED) {
                     interleaveDisabled = true;
                 }
@@ -452,91 +512,144 @@ public class XModemTransfer {
     }
 
     /**
-     * Transmit one window and collect its acknowledgements. Retries are go-back-N from the first
-     * block not yet acknowledged: the receiver accepts blocks strictly in order, so any block after
-     * a gap has already been rejected and must be resent. Duplicates that the receiver did accept
-     * (the lost-ACK case) are answered with a duplicate ACK and never written twice.
+     * Collects responses for the oldest in-flight window until its acknowledgements cover it, a NAK
+     * burst finishes, the peer cancels, or the window's own block timeout expires.
      *
-     * <p>A response is cumulative: its number says "everything up to this block is on disk", so one
-     * response may clear several packets. That is the whole point of the receiver's deferred
-     * acknowledgement — on a link where the reverse direction is expensive, four separate answers
-     * per window cost more than the data they cover.
+     * <p>The round never ends on a short quiet gap while the receiver has said nothing yet. With a
+     * cumulative answer, "the receiver stopped talking" while blocks are still outstanding means
+     * the answer is still in flight, not that the packets were lost — and on a link whose reverse
+     * path is starved by the host, that gap is the normal case rather than the exception. Ending
+     * the round there retransmitted windows the receiver had already stored; the duplicate frames
+     * saturated the forward path, the next answer arrived even later, and the transfer walked
+     * itself onto a plateau. Before the first NAK, only full coverage, a torn response, a cancel or
+     * the block timeout ends a round with blocks still outstanding.
+     *
+     * <p>Once a NAK has arrived the receiver is actively rejecting, and it writes its NAKs back to
+     * back — one per block it dropped, not one per window. So from then on a short quiet gap does
+     * mean the burst is over, and the round may end there: the go-back-N resend covers every block
+     * the burst named, and leaving the tail of the burst unread would make the next round read it
+     * as a fresh rejection and resend a second time.
+     *
+     * @return false when the peer cancelled the transfer
      */
-    private boolean sendWindow(List<byte[]> packets, int[] blockNumbers) throws IOException {
-        int count = packets.size();
-        boolean[] acknowledged = new boolean[count];
-        int outstanding = count;
-
-        for (int attempt = 0; attempt < MAX_RETRIES; attempt++) {
-            assertSessionCurrent();
-
-            int first = 0;
-            while (first < count && acknowledged[first]) {
-                first++;
-            }
-            for (int i = first; i < count; i++) {
-                serialPort.write(packets.get(i));
-            }
-
-            // A cumulative answer means the round no longer has a predictable response count: one
-            // ACK can cover the window, and each rejected block adds a NAK on top of it. So the
-            // round ends when the receiver stops talking — a short quiet gap once something has
-            // arrived — rather than after a fixed number of responses. Before anything arrives the
-            // full block timeout still applies, so a genuinely lost window is not retried early.
-            int answered = 0;
-            long deadline = System.currentTimeMillis() + TIMEOUT_MS;
-            while (outstanding > 0) {
-                long remaining = deadline - System.currentTimeMillis();
-                if (remaining <= 0) {
-                    break;
-                }
-                int wait = answered == 0 ? (int) remaining : (int) Math.min(remaining, RESPONSE_QUIET_MS);
-                int control = readResponseByteConsumingFrames(wait);
-                if (control < 0) {
-                    break;
-                }
-                if (control == CAN) {
-                    cancelSignalled = true;
-                    return false;
-                }
-                if (control != ACK && control != NAK) {
-                    // A straggler handshake 'C' or line noise: harmless inside a window (the
-                    // numbered responses still map to their blocks), but worth recording — it is
-                    // the same evidence the classic path uses to keep the conservative drain.
-                    if (control == C) {
-                        noteStraggler("a windowed response position (ignored)");
-                    }
-                    continue;
-                }
-                int left = (int) Math.max(1, deadline - System.currentTimeMillis());
-                int number = readByteWithTimeout(left);
-                if (number < 0) {
-                    break;
-                }
-                answered++;
-                if (control == ACK) {
-                    // Cumulative: the number is the last block the receiver has contiguously
-                    // stored, so every outstanding packet up to it is done. A number behind a
-                    // packet (the modular distance turns "behind" into a value ≥ 128) covers
-                    // nothing, which is how a stale ACK for an earlier window is ignored.
-                    for (int i = 0; i < count; i++) {
-                        if (acknowledged[i]) {
-                            continue;
-                        }
-                        if (((number - blockNumbers[i]) & 0xFF) < 128) {
-                            acknowledged[i] = true;
-                            outstanding--;
-                            firstBlockAckSeen = true;
-                        }
-                    }
-                }
-            }
-
-            if (outstanding == 0) {
+    private boolean collectWindowResponses(Deque<SendWindow> inFlight) throws IOException {
+        SendWindow head = inFlight.peek();
+        long deadline = head.roundStartedAt + TIMEOUT_MS;
+        boolean rejecting = false;
+        while (head.outstanding > 0) {
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) {
                 return true;
             }
+            int wait = rejecting ? (int) Math.min(remaining, NAK_BURST_QUIET_MS) : (int) remaining;
+            int control = readResponseByteConsumingFrames(wait);
+            if (control < 0) {
+                return true;
+            }
+            if (control == CAN) {
+                cancelSignalled = true;
+                return false;
+            }
+            if (control != ACK && control != NAK) {
+                // A straggler handshake 'C' or line noise: harmless inside a window (the numbered
+                // responses still map to their blocks), but worth recording — it is the same
+                // evidence the classic path uses to keep the conservative drain.
+                if (control == C) {
+                    noteStraggler("a windowed response position (ignored)");
+                }
+                continue;
+            }
+            int number =
+                    readByteWithTimeout((int) Math.max(1, deadline - System.currentTimeMillis()));
+            if (number < 0) {
+                return true;
+            }
+            if (control == NAK) {
+                // The receiver is waiting for a resend right now. Do not go back to N on the
+                // first one: the rest of its burst is already on the line and names blocks the
+                // same resend covers, so keep reading until the burst falls quiet.
+                rejecting = true;
+                continue;
+            }
+            // Cumulative: the number is the last block the receiver has contiguously stored, so
+            // every outstanding packet up to it — in any in-flight window — is done. A number
+            // behind a packet (the modular distance turns "behind" into a value >= 128) covers
+            // nothing, which is how a stale answer for an earlier window is ignored.
+            for (SendWindow window : inFlight) {
+                for (int i = 0; i < window.count; i++) {
+                    if (window.acknowledged[i]) {
+                        continue;
+                    }
+                    if (((number - window.blockNumbers[i]) & 0xFF) < 128) {
+                        window.acknowledged[i] = true;
+                        window.outstanding--;
+                        firstBlockAckSeen = true;
+                    }
+                }
+            }
         }
-        return false;
+        return true;
+    }
+
+    /**
+     * Go-back-N retransmission across the in-flight queue: every block from the first
+     * unacknowledged one onward goes back on the line, because the receiver discards blocks that
+     * arrive after a gap and would only NAK them again. Blocks the receiver already stored (the
+     * lost-answer case) are answered with a duplicate acknowledgement and never written twice.
+     *
+     * <p>The head window carries the retry budget and the failure report; windows behind it that
+     * resent as collateral get a fresh round deadline, since their own answers may still be in
+     * flight when the gap was noticed.
+     *
+     * @return false when the head window exhausted its retries
+     */
+    private boolean resendFromFirstUnacked(Deque<SendWindow> inFlight) throws IOException {
+        SendWindow head = inFlight.peek();
+        head.attempts++;
+        if (head.attempts > MAX_RETRIES) {
+            return false;
+        }
+        for (SendWindow window : inFlight) {
+            boolean resent = false;
+            for (int i = 0; i < window.count; i++) {
+                if (window.acknowledged[i]) {
+                    continue;
+                }
+                serialPort.write(window.packets.get(i));
+                resent = true;
+            }
+            if (resent && window != head) {
+                window.roundStartedAt = System.currentTimeMillis();
+            }
+        }
+        head.roundStartedAt = System.currentTimeMillis();
+        return true;
+    }
+
+    /**
+     * One window of blocks travelling together, tracked from its first write until its
+     * acknowledgements cover it. Windows overlap on the line — a new window is written while an
+     * earlier one still waits for its answer — so coverage is tracked per block, and a cumulative
+     * answer can retire blocks in several windows at once.
+     */
+    private static final class SendWindow {
+        final List<byte[]> packets;
+        final int[] blockNumbers;
+        final int[] payloadBytes;
+        final int count;
+        final boolean[] acknowledged;
+        int outstanding;
+        long roundStartedAt;
+        int attempts;
+
+        SendWindow(List<byte[]> packets, int[] blockNumbers, int[] payloadBytes, int count) {
+            this.packets = packets;
+            this.blockNumbers = blockNumbers;
+            this.payloadBytes = payloadBytes;
+            this.count = count;
+            this.acknowledged = new boolean[count];
+            this.outstanding = count;
+        }
     }
 
     /** Maps a block header to its windowed-mode twin, which also selects numbered ACK framing. */
@@ -659,8 +772,7 @@ public class XModemTransfer {
                 // wire already, so a quiet beat here means the window ended. Answering immediately
                 // would put one response back on the line per block — exactly the reverse traffic
                 // this deferral exists to remove.
-                int header =
-                        readByteWithTimeout(owedAck >= 0 ? ACK_FLUSH_QUIET_MS : TIMEOUT_MS);
+                int header = readByteWithTimeout(owedAck >= 0 ? ACK_FLUSH_QUIET_MS : TIMEOUT_MS);
                 if (header < 0 && owedAck >= 0) {
                     flushOwedAck();
                     header = readByteWithTimeout(TIMEOUT_MS);
@@ -822,8 +934,7 @@ public class XModemTransfer {
                 // already saved — the sender never advances past an unacknowledged block. The
                 // modular distance separates "behind" from "ahead" without a 256-entry history.
                 int distance = (expectedBlockNumber - blockNum) & 0xFF;
-                boolean duplicate =
-                        windowedMode ? distance > 0 && distance < 128 : distance == 1;
+                boolean duplicate = windowedMode ? distance > 0 && distance < 128 : distance == 1;
                 if (distance == 0) {
                     int toWrite = blockSize;
                     if (expectedDataLength >= 0 && written + toWrite > expectedDataLength) {

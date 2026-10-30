@@ -1166,7 +1166,10 @@ class XModemTransferTest {
         StagedSerialPortManager serialPort =
                 new StagedSerialPortManager(
                         new byte[] {XModemTransfer.WINDOWED},
-                        List.of(new Stage(3, new byte[] {XModemTransfer.ACK, 1, XModemTransfer.CAN})));
+                        List.of(
+                                new Stage(
+                                        3,
+                                        new byte[] {XModemTransfer.ACK, 1, XModemTransfer.CAN})));
 
         XModemTransfer transfer = new XModemTransfer(serialPort);
 
@@ -1204,6 +1207,166 @@ class XModemTransferTest {
                         XModemTransfer.SOH_WINDOWED,
                         XModemTransfer.SOH_WINDOWED),
                 dataHeaders);
+    }
+
+    @Test
+    @Timeout(20)
+    void windowedSendWaitsOutALateAnswerInsteadOfResendingTheWindow() throws IOException {
+        // The hidlink bridge answers a window in 111 ms on average and 390 ms in the tail. The old
+        // 5 ms quiet rule judged every one of those answers "lost" and resent the window the
+        // receiver had already stored: the duplicates saturated the forward path, the next answer
+        // came back even later, and the transfer walked itself onto a plateau. An answer that
+        // arrives after any quiet gap must simply be waited out.
+        byte[] payload = new byte[4 * 4096];
+        Arrays.fill(payload, (byte) 0x47);
+        ByteArrayOutputStream late = new ByteArrayOutputStream();
+        late.writeBytes(windowedAcks(4));
+        late.writeBytes(windowedEotAck());
+        GapSerialPortManager serialPort =
+                new GapSerialPortManager(
+                        new byte[] {XModemTransfer.WINDOWED}, late.toByteArray(), 300);
+
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        long started = System.currentTimeMillis();
+        assertTrue(transfer.send(payload));
+        assertTrue(
+                System.currentTimeMillis() - started >= 300,
+                "the late answer must be waited for, not answered with a resend");
+        assertEquals(
+                4,
+                countDataPackets(serialPort.getWrites()),
+                "a window whose answer is merely late must not be retransmitted: "
+                        + blockNumbers(serialPort.getWrites()));
+    }
+
+    @Test
+    @Timeout(20)
+    void windowedSendStreamsTheSecondWindowBeforeTheFirstAnswerArrives() throws IOException {
+        // The answer only becomes readable once eight packets are on the line, so a sender that
+        // stops after every window can never get there: it would idle out the block timeout and
+        // resend instead. One window of send-ahead is what carries the acknowledgement's round
+        // trip — and it also means a single cumulative answer retires both windows at once.
+        byte[] payload = new byte[8 * 4096];
+        Arrays.fill(payload, (byte) 0x48);
+        StagedSerialPortManager serialPort =
+                new StagedSerialPortManager(
+                        new byte[] {XModemTransfer.WINDOWED},
+                        List.of(new Stage(8, windowedAcks(8)), new Stage(8, windowedEotAck())));
+
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        assertTrue(transfer.send(payload));
+
+        assertEquals(
+                List.of(1, 2, 3, 4, 5, 6, 7, 8),
+                blockNumbers(serialPort.getWrites()),
+                "both windows go out before the first answer is read, and one answer covers them"
+                        + " both without a resend");
+    }
+
+    @Test
+    @Timeout(20)
+    void windowedSendIgnoresAStaleAnswerForAnAlreadyRetiredWindow() throws IOException {
+        // A repeated answer naming block 4 arrives while window two is still in flight. Its number
+        // is behind every block of that window, so it must cover nothing: treating it as coverage
+        // would retire blocks the receiver has not stored yet.
+        byte[] payload = new byte[8 * 4096];
+        Arrays.fill(payload, (byte) 0x49);
+        StagedSerialPortManager serialPort =
+                new StagedSerialPortManager(
+                        new byte[] {XModemTransfer.WINDOWED},
+                        List.of(
+                                new Stage(
+                                        8,
+                                        new byte[] {
+                                            XModemTransfer.ACK,
+                                            4,
+                                            XModemTransfer.ACK,
+                                            4,
+                                            XModemTransfer.ACK,
+                                            8
+                                        }),
+                                new Stage(8, windowedEotAck())));
+
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        assertTrue(transfer.send(payload));
+
+        assertEquals(
+                List.of(1, 2, 3, 4, 5, 6, 7, 8),
+                blockNumbers(serialPort.getWrites()),
+                "an answer whose number is behind the in-flight window covers nothing");
+    }
+
+    @Test
+    @Timeout(20)
+    void windowedSendGoesBackToNAcrossEveryWindowInFlight() throws IOException {
+        // The receiver stored block 1 and rejected everything behind it. The retransmission has to
+        // span both in-flight windows, not just the one the loss was noticed in: the receiver
+        // discards blocks that arrive after a gap, so window two's survivors are gone too.
+        byte[] payload = new byte[8 * 4096];
+        Arrays.fill(payload, (byte) 0x4A);
+        ByteArrayOutputStream nakBurst = new ByteArrayOutputStream();
+        nakBurst.write(XModemTransfer.ACK);
+        nakBurst.write(1);
+        for (int block = 2; block <= 8; block++) {
+            nakBurst.write(XModemTransfer.NAK);
+            nakBurst.write(block);
+        }
+        StagedSerialPortManager serialPort =
+                new StagedSerialPortManager(
+                        new byte[] {XModemTransfer.WINDOWED},
+                        List.of(
+                                new Stage(8, nakBurst.toByteArray()),
+                                new Stage(15, windowedAcks(8)),
+                                new Stage(15, windowedEotAck())));
+
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        assertTrue(transfer.send(payload));
+
+        assertEquals(
+                List.of(1, 2, 3, 4, 5, 6, 7, 8, 2, 3, 4, 5, 6, 7, 8),
+                blockNumbers(serialPort.getWrites()),
+                "go-back-N covers every unacknowledged block in flight, in either window");
+    }
+
+    @Test
+    @Timeout(30)
+    void windowedSendRetransmitsAfterTheBlockTimeoutWhenNoAnswerComes() throws IOException {
+        // Nothing at all comes back: the first window's stage never unlocks. The block timeout is
+        // the only thing left that can end the round, and it must end it with a retransmission
+        // rather than a failure.
+        byte[] payload = new byte[4 * 4096];
+        Arrays.fill(payload, (byte) 0x4B);
+        StagedSerialPortManager serialPort =
+                new StagedSerialPortManager(
+                        new byte[] {XModemTransfer.WINDOWED},
+                        List.of(new Stage(8, windowedAcks(4)), new Stage(8, windowedEotAck())));
+
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        long started = System.currentTimeMillis();
+        assertTrue(transfer.send(payload));
+
+        assertTrue(
+                System.currentTimeMillis() - started >= 9_500,
+                "a window with no answer at all waits out the block timeout first");
+        assertEquals(
+                List.of(1, 2, 3, 4, 1, 2, 3, 4),
+                blockNumbers(serialPort.getWrites()),
+                "the timeout retransmits the whole window from its first block");
+    }
+
+    private static List<Integer> blockNumbers(List<byte[]> writes) {
+        List<Integer> numbers = new ArrayList<>();
+        for (byte[] write : writes) {
+            if (write.length > 4) {
+                numbers.add(write[1] & 0xFF);
+            }
+        }
+        return numbers;
     }
 
     @Test
