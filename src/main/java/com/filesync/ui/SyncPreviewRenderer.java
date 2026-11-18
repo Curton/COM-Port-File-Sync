@@ -4,7 +4,9 @@ import com.filesync.sync.ConflictInfo;
 import com.filesync.sync.FileChangeDetector;
 import com.filesync.sync.GitStatusUtil;
 import com.filesync.sync.GitignoreParser;
+import com.filesync.sync.SafePaths;
 import com.filesync.sync.SyncPreviewPlan;
+import com.filesync.util.WindowsRecycleBin;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
@@ -76,6 +78,21 @@ public class SyncPreviewRenderer {
         public List<SyncPreviewRow> getRows() {
             return rows;
         }
+    }
+
+    /**
+     * Hook for the destructive action: production uses the Windows Recycle Bin, tests inject a
+     * recorder so no test ever touches the real one.
+     */
+    @FunctionalInterface
+    interface TrashMover {
+        void moveToTrash(File file) throws IOException;
+    }
+
+    private TrashMover trashMover = WindowsRecycleBin::moveToTrash;
+
+    void setTrashMover(TrashMover trashMover) {
+        this.trashMover = trashMover;
     }
 
     private final JFrame owner;
@@ -403,11 +420,13 @@ public class SyncPreviewRenderer {
     }
 
     /**
-     * Right-click popup on a preview row: "Ignore" writes the row's path into the sync folder's
+     * Right-click popup on a preview row. "Ignore" writes the row's path into the sync folder's
      * root .filesyncignore (this side only) and drops every row the pattern covers from the open
      * dialog. Removing the row exempts it from this session — Start Sync executes only checked rows
      * — while the ignore entry excludes it from every later manifest and, via the delete guard,
-     * from mirror-mode deletion.
+     * from mirror-mode deletion. "Delete" is offered only when the row has a real local file; it
+     * moves that file to the Recycle Bin and drops the row so Start Sync cannot transfer a file
+     * that is already gone.
      */
     private void maybeShowIgnorePopup(
             MouseEvent e, JTable table, DefaultTableModel model, List<SyncPreviewRow> rows) {
@@ -436,6 +455,13 @@ public class SyncPreviewRenderer {
         JMenuItem ignoreItem = CenteredMenuItem.of("Ignore (add to .filesyncignore)");
         ignoreItem.addActionListener(event -> ignoreRow(target, model, rows));
         popup.add(ignoreItem);
+
+        File localFile = localFileFor(target);
+        if (localFile != null) {
+            JMenuItem deleteItem = CenteredMenuItem.of("Delete (move to Recycle Bin)");
+            deleteItem.addActionListener(event -> deleteLocalFile(target, localFile, model, rows));
+            popup.add(deleteItem);
+        }
         return popup;
     }
 
@@ -460,6 +486,68 @@ public class SyncPreviewRenderer {
         }
         removeRowsCoveredByIgnorePatterns(model, rows, patterns);
         logSink.accept("Added to .filesyncignore (this side only): " + String.join(", ", patterns));
+    }
+
+    /**
+     * The local file a row's Delete action would trash, or null when the row has none. Transfer
+     * rows own a file at their path; a rename owns the file at its old path. Remote-only deletions
+     * and directory rows have no local file, so they get no Delete item.
+     */
+    File localFileFor(SyncPreviewRow row) {
+        File syncFolder = previewSyncFolder;
+        if (syncFolder == null || !isLocalFileRow(row.getOperationType())) {
+            return null;
+        }
+        String relativePath =
+                row.getOperationType() == SyncPreviewOperationType.RENAME
+                        ? row.getAltPath()
+                        : row.getPath();
+        if (relativePath == null || relativePath.isEmpty()) {
+            return null;
+        }
+        try {
+            // Canonical containment check first; trash the absolute path so a symlink inside the
+            // folder is trashed as a link instead of following it to its target outside.
+            SafePaths.resolveWithin(syncFolder, relativePath);
+        } catch (IOException e) {
+            return null;
+        }
+        File file = new File(syncFolder, relativePath).getAbsoluteFile();
+        return file.isFile() ? file : null;
+    }
+
+    private static boolean isLocalFileRow(SyncPreviewOperationType type) {
+        return switch (type) {
+            case CONFLICT, TRANSFER_FILE, NEW, MODIFIED, APPEND, RENAME -> true;
+            default -> false;
+        };
+    }
+
+    /** Trash the local file, then drop its row so the current sync cannot try to send it. */
+    private void deleteLocalFile(
+            SyncPreviewRow target, File file, DefaultTableModel model, List<SyncPreviewRow> rows) {
+        try {
+            trashMover.moveToTrash(file);
+        } catch (IOException e) {
+            logSink.accept("Delete failed for " + file.getAbsolutePath() + ": " + e.getMessage());
+            if (owner != null) {
+                JOptionPane.showMessageDialog(
+                        owner,
+                        "Could not move to the Recycle Bin:\n"
+                                + file.getAbsolutePath()
+                                + "\n"
+                                + e.getMessage(),
+                        "Delete failed",
+                        JOptionPane.ERROR_MESSAGE);
+            }
+            return;
+        }
+        int index = rows.indexOf(target);
+        if (index >= 0) {
+            model.removeRow(index);
+            rows.remove(index);
+        }
+        logSink.accept("Moved to Recycle Bin (this side only): " + file.getAbsolutePath());
     }
 
     /**

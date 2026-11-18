@@ -5,7 +5,7 @@
 
     <groupId>com.filesync</groupId>
     <artifactId>com-file-sync</artifactId>
-    <version>1.6.67</version>
+    <version>1.6.68</version>
     <packaging>jar</packaging>
 
     <name>COM Port File Sync</name>
@@ -26,6 +26,12 @@
             <groupId>com.google.code.gson</groupId>
             <artifactId>gson</artifactId>
             <version>2.13.2</version>
+        </dependency>
+        <!-- Windows Recycle Bin API (SHFileOperation); the app is Windows-only for serial links. -->
+        <dependency>
+            <groupId>net.java.dev.jna</groupId>
+            <artifactId>jna-platform</artifactId>
+            <version>5.13.0</version>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
