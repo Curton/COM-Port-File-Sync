@@ -2,22 +2,40 @@ package com.filesync.ui;
 
 import com.filesync.sync.FileSyncManager;
 import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.UnsupportedFlavorException;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import javax.swing.JComponent;
+import javax.swing.JProgressBar;
 import javax.swing.SwingUtilities;
 import javax.swing.TransferHandler;
 
-/** Drag-and-drop handling for incoming dropped files. */
+/**
+ * Drag-and-drop handling for incoming dropped files.
+ *
+ * <p>{@link TransferHandler#importData} runs on the event dispatch thread, so it must not touch the
+ * dropped paths at all. Every {@link File#exists()}/{@code isFile()}/{@code isDirectory()} is a
+ * native call, and for a drag out of a network share or a cloud-synced/placeholder folder that call
+ * can block for the SMB or cloud-filter timeout (tens of seconds, occasionally indefinitely when
+ * the provider is wedged). While it blocks, the whole window stops repainting and every queued log
+ * line waits behind it — the intermittent "the app hangs completely when I drop a file" symptom.
+ * The drop callback therefore only extracts the file list and the in-memory connection flags;
+ * validation, packing and the transfer itself run on a worker thread.
+ */
 public class DragDropController {
+    private static final String DROP_HINT_TEXT = "Drop files or folders to send to remote";
+
     private final JComponent dropTarget;
     private final MainFrameComponents components;
     private final FileSyncManager syncManager;
     private final MainFrameState state;
     private final LogController logController;
     private String progressBarTextBeforeDrop;
+
+    /** Last hint state requested; EDT-confined along with {@link #progressBarTextBeforeDrop}. */
+    private volatile boolean dropHintRequested;
 
     public DragDropController(
             JComponent dropTarget,
@@ -46,19 +64,21 @@ public class DragDropController {
                     @SuppressWarnings("unchecked")
                     @Override
                     public boolean importData(TransferSupport support) {
+                        // Do not re-run canImport here: it would arm the drop hint again right
+                        // after the clear below, leaving it on the progress bar after the drop.
                         clearDropHint();
-                        if (!canImport(support)) {
+                        if (!support.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
                             logController.log("Please drop files or folders to send.");
                             return false;
                         }
 
+                        List<File> droppedFiles;
                         try {
-                            List<File> droppedFiles =
+                            droppedFiles =
                                     (List<File>)
                                             support.getTransferable()
                                                     .getTransferData(DataFlavor.javaFileListFlavor);
-                            return handleDroppedFiles(droppedFiles);
-                        } catch (java.awt.datatransfer.UnsupportedFlavorException ex) {
+                        } catch (UnsupportedFlavorException ex) {
                             logController.log(
                                     "Cannot handle dropped item: unsupported data flavor");
                             return false;
@@ -66,28 +86,18 @@ public class DragDropController {
                             logController.log("Failed to process dropped item: " + ex.getMessage());
                             return false;
                         }
+                        return handleDroppedFiles(droppedFiles);
                     }
                 });
     }
 
+    /**
+     * Accepts a drop on the EDT. Only the in-memory connection gates are checked here (volatile
+     * reads and atomics); the dropped paths are not touched — see {@link #sendDroppedItems}.
+     */
     private boolean handleDroppedFiles(List<File> droppedFiles) {
         if (droppedFiles == null || droppedFiles.isEmpty()) {
             logController.log("No dropped files found");
-            return false;
-        }
-
-        List<File> validItems = new ArrayList<>();
-        for (File item : droppedFiles) {
-            if (item != null && item.exists() && (item.isFile() || item.isDirectory())) {
-                validItems.add(item);
-            } else {
-                logController.log(
-                        "Skipping dropped item (not a file or folder): "
-                                + (item == null ? "unknown" : item.getName()));
-            }
-        }
-        if (validItems.isEmpty()) {
-            logController.log("No droppable files or folders found");
             return false;
         }
 
@@ -100,47 +110,96 @@ public class DragDropController {
             return false;
         }
 
-        if (validItems.size() == 1 && validItems.get(0).isFile()) {
-            File droppedFile = validItems.get(0);
-            new Thread(() -> syncManager.sendDropFile(droppedFile), "DroppedFileSender").start();
-            logController.log("Sending dropped file: " + droppedFile.getAbsolutePath());
-            return true;
+        List<File> items = new ArrayList<>(droppedFiles.size());
+        for (File file : droppedFiles) {
+            if (file != null) {
+                items.add(file);
+            }
+        }
+        if (items.isEmpty()) {
+            logController.log("No droppable files or folders found");
+            return false;
         }
 
-        // Several items, or at least one folder: one packed archive transfer; the peer unpacks
-        // it into a folder under its Downloads directory.
-        List<File> itemsToSend = List.copyOf(validItems);
-        new Thread(() -> syncManager.sendDropFiles(itemsToSend), "DroppedFileSender").start();
-        logController.log(
-                "Sending "
-                        + itemsToSend.size()
-                        + " dropped item(s) (folders are packed into an archive)");
+        Thread sender = new Thread(() -> sendDroppedItems(items), "DroppedFileSender");
+        // A stat stuck in a dead network provider must not keep the JVM alive after the window
+        // closes; the transfer itself owns the link either way.
+        sender.setDaemon(true);
+        sender.start();
         return true;
     }
 
+    /**
+     * Worker half of a drop: validates the paths off the EDT and hands them to the drop service.
+     */
+    private void sendDroppedItems(List<File> droppedFiles) {
+        try {
+            List<File> validItems = new ArrayList<>();
+            for (File item : droppedFiles) {
+                if (item.exists() && (item.isFile() || item.isDirectory())) {
+                    validItems.add(item);
+                } else {
+                    logController.log(
+                            "Skipping dropped item (not a file or folder): " + item.getName());
+                }
+            }
+            if (validItems.isEmpty()) {
+                logController.log("No droppable files or folders found");
+                return;
+            }
+
+            if (validItems.size() == 1 && validItems.get(0).isFile()) {
+                File droppedFile = validItems.get(0);
+                logController.log("Sending dropped file: " + droppedFile.getAbsolutePath());
+                syncManager.sendDropFile(droppedFile);
+                return;
+            }
+
+            // Several items, or at least one folder: one packed archive transfer; the peer
+            // unpacks it into a folder under its Downloads directory.
+            logController.log(
+                    "Sending "
+                            + validItems.size()
+                            + " dropped item(s) (folders are packed into an archive)");
+            syncManager.sendDropFiles(validItems);
+        } catch (RuntimeException ex) {
+            // Dropped paths can fail in ways the drop service never sees (a SecurityException
+            // from a protected folder, a provider error from a disconnected drive); this worker
+            // is the last place that can report it.
+            logController.log("Failed to process dropped items: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * Arms or clears the progress-bar hint. Called on every drag-enter/drag-over event, so the
+     * requested state is compared first: only a transition queues an EDT task instead of flooding
+     * the queue with one repaint per mouse move.
+     */
     private void setDropHint(boolean active) {
-        SwingUtilities.invokeLater(
-                () -> {
-                    if (active) {
-                        if (progressBarTextBeforeDrop == null) {
-                            progressBarTextBeforeDrop = components.getProgressBar().getString();
-                        }
-                        components
-                                .getProgressBar()
-                                .setString("Drop files or folders to send to remote");
-                    } else {
-                        clearDropHint();
-                    }
-                });
+        if (dropHintRequested == active) {
+            return;
+        }
+        dropHintRequested = active;
+        SwingUtilities.invokeLater(() -> applyDropHint(active));
     }
 
     private void clearDropHint() {
-        SwingUtilities.invokeLater(
-                () -> {
-                    if (progressBarTextBeforeDrop != null) {
-                        components.getProgressBar().setString(progressBarTextBeforeDrop);
-                        progressBarTextBeforeDrop = null;
-                    }
-                });
+        setDropHint(false);
+    }
+
+    /** EDT-only: swaps the progress-bar text on a hint transition. */
+    private void applyDropHint(boolean active) {
+        JProgressBar progressBar = components.getProgressBar();
+        if (active) {
+            progressBarTextBeforeDrop = progressBar.getString();
+            progressBar.setString(DROP_HINT_TEXT);
+            return;
+        }
+        // Restore only when the bar still shows the hint: a transfer's progress text (or the
+        // Ready reset after a previous transfer) may have taken the bar over in the meantime.
+        if (DROP_HINT_TEXT.equals(progressBar.getString())) {
+            progressBar.setString(progressBarTextBeforeDrop);
+        }
+        progressBarTextBeforeDrop = null;
     }
 }
