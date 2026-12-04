@@ -10,6 +10,7 @@ import com.filesync.sync.FileSyncManager;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.swing.JTextArea;
 import javax.swing.SwingUtilities;
 import org.junit.jupiter.api.Test;
@@ -133,6 +134,50 @@ class ConnectionSingleFlightTest {
             assertFalse(
                     serialPort.closeEntered.await(1, TimeUnit.SECONDS),
                     "a connection timeout must not close the port while a disconnect is tearing down");
+        } finally {
+            syncManager.releaseDisconnect.countDown();
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    void aStalledTeardownDoesNotStrandTheUiInDisconnecting() throws Exception {
+        CountingSerialPortManager serialPort = new CountingSerialPortManager();
+        serialPort.blockOpens = false;
+        CountingFileSyncManager syncManager = new CountingFileSyncManager(serialPort);
+        MainFrameComponents components = new MainFrameComponents();
+        components.getPortComboBox().addItem("COM1");
+        MainFrameState state = new MainFrameState();
+        state.setConnected(true);
+        ConnectionController controller =
+                createConnectionController(components, serialPort, syncManager, state);
+        controller.initEventHandlers(() -> {});
+
+        SwingUtilities.invokeAndWait(() -> components.getConnectButton().doClick());
+        assertTrue(
+                syncManager.firstDisconnectEntered.await(5, TimeUnit.SECONDS),
+                "the click must start tearing the connection down");
+
+        // The teardown stays parked until the watchdog returns the UI to idle.
+        long deadline = System.currentTimeMillis() + 6000;
+        while (state.getPhase() != MainFrameState.ConnectionPhase.IDLE
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
+        try {
+            assertEquals(
+                    MainFrameState.ConnectionPhase.IDLE,
+                    state.getPhase(),
+                    "a stalled teardown must not strand the UI in Disconnecting");
+            AtomicReference<String> label = new AtomicReference<>();
+            AtomicReference<Boolean> enabled = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(
+                    () -> {
+                        label.set(components.getConnectButton().getText());
+                        enabled.set(components.getConnectButton().isEnabled());
+                    });
+            assertEquals("Connect", label.get(), "the button must return to its idle label");
+            assertTrue(enabled.get(), "the button must not stay disabled");
         } finally {
             syncManager.releaseDisconnect.countDown();
         }

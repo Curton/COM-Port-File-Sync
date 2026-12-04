@@ -207,6 +207,12 @@ public class MainFrame extends JFrame {
         if (eventBus != null && eventBusListener != null) {
             eventBus.unregister(eventBusListener);
         }
-        syncManager.disconnect(true);
+        // Closing the port can wait on a driver whose read is parked, and the disconnect notice
+        // can wait on a busy wire. Neither may block windowClosing(): that would make the window
+        // itself impossible to close. The thread is a daemon, so EXIT_ON_CLOSE does not wait for
+        // it.
+        Thread teardown = new Thread(() -> syncManager.disconnect(true), "WindowCloseTeardown");
+        teardown.setDaemon(true);
+        teardown.start();
     }
 }

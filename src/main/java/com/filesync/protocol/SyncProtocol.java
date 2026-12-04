@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -48,6 +49,13 @@ public class SyncProtocol {
     // very byte the session is claiming the wire for - a single stolen byte desynchronises the
     // block parser, because the header, the block number and the payload are consumed in order.
     private final ReentrantLock lineHandover = new ReentrantLock();
+
+    // Serialises command writes with the compound wire operations in SharedTextService and
+    // FileDropService (busy check + first write). An explicit ReentrantLock instead of the
+    // synchronized monitor lets teardown try to take it with a deadline: a shared-text XMODEM
+    // transfer holds this lock for its whole duration, and a best-effort DISCONNECT must never
+    // wait behind one - it would strand the UI in "Disconnecting..." until the transfer ends.
+    private final ReentrantLock wireWriteLock = new ReentrantLock();
 
     // The thread that owns the command line: the one inside a synchronous exchange
     // (waitForCommand, or a bare receiveCommand loop). Two rules hang off it: only the owner may
@@ -316,9 +324,27 @@ public class SyncProtocol {
         this.interleavedFrameHandler = handler;
     }
 
+    /**
+     * Acquires the write lock for a compound wire operation (a busy check followed by the first
+     * frame of a transfer). Callers must pair it with {@link #unlockWire()} in a finally block.
+     */
+    public void lockWire() {
+        wireWriteLock.lock();
+    }
+
+    /** Releases the write lock acquired by {@link #lockWire()}. */
+    public void unlockWire() {
+        wireWriteLock.unlock();
+    }
+
     /** Send a command message */
-    public synchronized void sendCommand(String command, String... params) throws IOException {
-        serialPort.writeLine(buildCommand(command, params));
+    public void sendCommand(String command, String... params) throws IOException {
+        lockWire();
+        try {
+            serialPort.writeLine(buildCommand(command, params));
+        } finally {
+            unlockWire();
+        }
     }
 
     /** Build the framed wire line for a command (without the trailing newline). */
@@ -2458,6 +2484,31 @@ public class SyncProtocol {
     /** Send disconnect notification */
     public void sendDisconnect() throws IOException {
         sendCommand(CMD_DISCONNECT);
+    }
+
+    /**
+     * Best-effort disconnect notification for teardown. Returns false without touching the wire if
+     * another operation holds the write lock past {@code timeoutMs} — e.g. a shared-text XMODEM
+     * transfer. Skipping is safe: the peer's heartbeat liveness check finds the dead link on its
+     * own, while waiting here would block the port close that unwinds that very transfer.
+     */
+    public boolean trySendDisconnect(long timeoutMs) throws IOException {
+        boolean acquired;
+        try {
+            acquired = wireWriteLock.tryLock(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        if (!acquired) {
+            return false;
+        }
+        try {
+            sendCommand(CMD_DISCONNECT);
+            return true;
+        } finally {
+            unlockWire();
+        }
     }
 
     /** Send role negotiation with priority and tie-breaker values */

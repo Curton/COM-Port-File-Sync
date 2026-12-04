@@ -32,6 +32,13 @@ public class FileSyncManager {
     private static final long INITIAL_CONNECT_TIMEOUT_MS =
             60000; // 60 seconds timeout for initial connection
 
+    /**
+     * Deadline for the best-effort DISCONNECT frame. A shared-text XMODEM send holds the protocol's
+     * write lock for its whole duration; waiting for it here would delay the port close that ends
+     * that session, and leave the UI stuck in "Disconnecting..." meanwhile.
+     */
+    private static final long DISCONNECT_NOTICE_TIMEOUT_MS = 1000;
+
     /** Files above this size use XMODEM instead of inline Base64 for content requests. */
     private static final long XMODEM_CONTENT_THRESHOLD = 64 * 1024;
 
@@ -448,7 +455,10 @@ public class FileSyncManager {
         wasManuallyDisconnected.set(true);
         if (notifyRemote && running.get() && serialPort.isOpen()) {
             try {
-                protocol.sendDisconnect();
+                if (!protocol.trySendDisconnect(DISCONNECT_NOTICE_TIMEOUT_MS)) {
+                    eventBus.post(
+                            new SyncEvent.LogEvent("Skipped disconnect notification - link busy"));
+                }
             } catch (IOException e) {
                 eventBus.post(
                         new SyncEvent.LogEvent(

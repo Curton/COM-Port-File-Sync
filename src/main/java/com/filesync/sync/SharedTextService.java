@@ -82,12 +82,16 @@ public class SharedTextService implements SyncProtocol.InterleavableTextSource {
                 return;
             }
             // The busy check and the wire write are one atomic step against a transfer claiming
-            // the line: FileDropService takes this same monitor around its transfer gate, so a
-            // frame that passed the check is fully on the wire before a drop announce goes out,
-            // and a frame checked after the claim sees the busy flag and queues instead. Without
-            // this, a frame could land inside the peer's transfer handshake, where it is drained
-            // as stale bytes and the text is silently lost.
-            synchronized (protocol) {
+            // the line: FileDropService takes this same lock around its transfer gate, so a frame
+            // that passed the check is fully on the wire before a drop announce goes out, and a
+            // frame checked after the claim sees the busy flag and queues instead. Without this,
+            // a frame could land inside the peer's transfer handshake, where it is drained as
+            // stale bytes and the text is silently lost.
+            //
+            // This lock spans a whole XMODEM send for oversized text, so teardown deliberately
+            // does not wait for it: see SyncProtocol.trySendDisconnect.
+            protocol.lockWire();
+            try {
                 if (transferBusySupplier.getAsBoolean()) {
                     eventBus.post(
                             new SyncEvent.LogEvent(
@@ -115,6 +119,8 @@ public class SharedTextService implements SyncProtocol.InterleavableTextSource {
                     // gray.
                     eventBus.post(new SyncEvent.SyncControlRefreshEvent());
                 }
+            } finally {
+                protocol.unlockWire();
             }
         }
     }

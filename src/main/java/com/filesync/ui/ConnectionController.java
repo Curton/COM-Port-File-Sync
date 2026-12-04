@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.swing.JComboBox;
 import javax.swing.JFrame;
 import javax.swing.JOptionPane;
@@ -27,6 +28,13 @@ public class ConnectionController {
      */
     private static final long PORT_POLL_INTERVAL_MS = 2000;
 
+    /**
+     * Upper bound on how long the UI may sit in "Disconnecting...". Teardown normally finishes in
+     * milliseconds; a driver stuck inside a native close must not strand the button forever. The
+     * watchdog only restores the UI - the teardown thread keeps running and still owns the port.
+     */
+    private static final long DISCONNECT_UI_TIMEOUT_MS = 3000;
+
     private final JFrame owner;
     private final MainFrameComponents components;
     private final SettingsManager settings;
@@ -40,6 +48,9 @@ public class ConnectionController {
 
     /** Items the drop-down currently holds, so a poll can tell a change from a repeated answer. */
     private volatile List<String> composedPorts = List.of();
+
+    /** Identifies the current teardown so a late watchdog/completion cannot reset a newer one. */
+    private final AtomicLong disconnectAttempt = new AtomicLong();
 
     private ScheduledExecutorService portPoller;
 
@@ -397,6 +408,7 @@ public class ConnectionController {
             // startListening() has just installed.
             return;
         }
+        long attempt = disconnectAttempt.incrementAndGet();
         state.setPhase(MainFrameState.ConnectionPhase.DISCONNECTING);
         components.getConnectButton().setText(DISCONNECTING_TEXT);
         components.getConnectButton().setEnabled(false);
@@ -405,15 +417,40 @@ public class ConnectionController {
         Thread teardownThread =
                 new Thread(
                         () -> {
-                            syncManager.disconnect(true);
-                            SwingUtilities.invokeLater(this::applyDisconnectedState);
+                            try {
+                                syncManager.disconnect(true);
+                            } finally {
+                                // A failure in teardown must not leave the button disabled forever.
+                                SwingUtilities.invokeLater(() -> applyDisconnectedState(attempt));
+                            }
                         },
                         "DisconnectWorker");
         teardownThread.setDaemon(true);
         teardownThread.start();
+
+        // Belt and braces for a native close that never returns: the UI goes idle on time even if
+        // the worker is still parked, so the user can retry or close the window.
+        Thread watchdog =
+                new Thread(
+                        () -> {
+                            try {
+                                Thread.sleep(DISCONNECT_UI_TIMEOUT_MS);
+                            } catch (InterruptedException e) {
+                                return;
+                            }
+                            SwingUtilities.invokeLater(() -> applyDisconnectedState(attempt));
+                        },
+                        "DisconnectWatchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
     }
 
-    private void applyDisconnectedState() {
+    private void applyDisconnectedState(long attempt) {
+        if (disconnectAttempt.get() != attempt
+                || state.getPhase() != MainFrameState.ConnectionPhase.DISCONNECTING) {
+            // A newer teardown owns the button, or this is the second of the two callbacks.
+            return;
+        }
         state.setPhase(MainFrameState.ConnectionPhase.IDLE);
         components.applyDisconnectedUi(Color.RED);
         updateSyncButtonState.run();
