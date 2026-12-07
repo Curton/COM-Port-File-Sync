@@ -23,9 +23,9 @@ public class SerialPortManager {
     private static final int DEFAULT_TIMEOUT_MS = 5000;
     private static final int POLL_INTERVAL_MS = 1;
 
-    private SerialPort serialPort;
-    private InputStream inputStream;
-    private OutputStream outputStream;
+    private volatile SerialPort serialPort;
+    private volatile InputStream inputStream;
+    private volatile OutputStream outputStream;
     private int baudRate;
     private int dataBits;
     private int stopBits;
@@ -130,22 +130,25 @@ public class SerialPortManager {
 
     /** Close the serial port */
     public void close() {
+        SerialPort port = serialPort;
+        InputStream in = inputStream;
+        OutputStream out = outputStream;
+        inputStream = null;
+        outputStream = null;
+        serialPort = null;
         try {
-            if (inputStream != null) {
-                inputStream.close();
+            if (in != null) {
+                in.close();
             }
-            if (outputStream != null) {
-                outputStream.close();
+            if (out != null) {
+                out.close();
             }
-            if (serialPort != null && serialPort.isOpen()) {
-                serialPort.closePort();
+            if (port != null && port.isOpen()) {
+                port.closePort();
             }
         } catch (IOException e) {
             e.printStackTrace();
         }
-        inputStream = null;
-        outputStream = null;
-        serialPort = null;
         // Teardown is a session transition too: bump so loops from the closed session observe
         // it. A later open() bumps again; both directions of the transition must be visible.
         bumpSessionEpoch();
@@ -171,7 +174,8 @@ public class SerialPortManager {
 
     /** Check if port is open */
     public boolean isOpen() {
-        return serialPort != null && serialPort.isOpen();
+        SerialPort port = serialPort;
+        return port != null && port.isOpen();
     }
 
     /** Write data to the serial port */
@@ -334,10 +338,11 @@ public class SerialPortManager {
 
     /** Set read timeout */
     public void setReadTimeout(int timeoutMs) {
-        if (serialPort != null) {
+        SerialPort port = serialPort;
+        if (port != null) {
             // Read-only on purpose: the write timeout is a separate budget and must survive a
             // temporary command-read slice.
-            serialPort.setComPortTimeouts(
+            port.setComPortTimeouts(
                     SerialPort.TIMEOUT_READ_SEMI_BLOCKING, timeoutMs, writeTimeoutMs);
         }
     }
@@ -370,8 +375,9 @@ public class SerialPortManager {
 
     public void setBaudRate(int baudRate) {
         this.baudRate = baudRate;
-        if (serialPort != null) {
-            serialPort.setBaudRate(baudRate);
+        SerialPort port = serialPort;
+        if (port != null) {
+            port.setBaudRate(baudRate);
         }
     }
 
@@ -381,8 +387,9 @@ public class SerialPortManager {
 
     public void setDataBits(int dataBits) {
         this.dataBits = dataBits;
-        if (serialPort != null) {
-            serialPort.setNumDataBits(dataBits);
+        SerialPort port = serialPort;
+        if (port != null) {
+            port.setNumDataBits(dataBits);
         }
     }
 
@@ -392,8 +399,9 @@ public class SerialPortManager {
 
     public void setStopBits(int stopBits) {
         this.stopBits = stopBits;
-        if (serialPort != null) {
-            serialPort.setNumStopBits(stopBits);
+        SerialPort port = serialPort;
+        if (port != null) {
+            port.setNumStopBits(stopBits);
         }
     }
 
@@ -403,12 +411,14 @@ public class SerialPortManager {
 
     public void setParity(int parity) {
         this.parity = parity;
-        if (serialPort != null) {
-            serialPort.setParity(parity);
+        SerialPort port = serialPort;
+        if (port != null) {
+            port.setParity(parity);
         }
     }
 
     public String getPortName() {
-        return serialPort != null ? serialPort.getSystemPortName() : null;
+        SerialPort port = serialPort;
+        return port != null ? port.getSystemPortName() : null;
     }
 }

@@ -1002,9 +1002,9 @@ public class SyncCoordinator {
             protocol.sendManifest(manifest);
             eventBus.post(new SyncEvent.LogEvent(manifestCountMessage("Manifest sent", manifest)));
         } finally {
+            touchHeartbeat();
             syncing.set(false);
             onSyncIdle.run();
-            touchHeartbeat();
             // Manifest XMODEM posts TRANSFER_PROGRESS (disables direction); preview has no
             // SYNC_COMPLETE on receiver.
             eventBus.post(new SyncEvent.SyncControlRefreshEvent());
@@ -1674,9 +1674,9 @@ public class SyncCoordinator {
             // keeps its pre-session base rather than optimistically confirming anything.
         }
         receiverWriteFailures.clear();
+        touchHeartbeat();
         syncing.set(false);
         protocol.resetXmodemInProgress();
-        touchHeartbeat();
         eventBus.post(new SyncEvent.SyncCompleteEvent());
     }
 
