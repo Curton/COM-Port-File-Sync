@@ -143,40 +143,55 @@ class FrameTapTest {
 
     @Test
     void blockDataWithBracketBytesPassesThrough() {
-        // XMODEM block payloads are arbitrary bytes. A trailing bracket run that could still open
-        // a frame is held for the next chunk; the moment the stream proves it is not a frame
-        // start, those bytes are released in order. Nothing is lost and nothing is buffered
-        // forever.
+        // XMODEM block payloads are arbitrary bytes. A trailing run of brackets is forwarded with
+        // the block: the sender may be waiting for an acknowledgement, so no next chunk is
+        // guaranteed to complete a "frame start" that was never real.
         FrameTap tap = new FrameTap(noRules, trace, Trace.Dir.APP_TO_PEER, new WireStats());
         byte[] block = {(byte) 0x02, 0x01, (byte) 0xFE, '[', '[', 'S'};
         process(block, tap);
-        assertPassedBytes(List.of(new byte[] {0x02, 0x01, (byte) 0xFE}));
+        assertPassedBytes(List.of(block));
         process("x", tap);
-        assertPassedBytes(
-                List.of(new byte[] {0x02, 0x01, (byte) 0xFE}, new byte[] {'[', '[', 'S', 'x'}));
+        assertPassedBytes(List.of(block, new byte[] {'x'}));
     }
 
     @Test
-    void trailingPartialStartPrefixIsHeldForTheNextChunk() {
+    void trailingPartialStartPrefixIsForwardedImmediately() {
+        // Only a complete "[[SYNC:" marker starts a frame. A prefix at a chunk boundary is ordinary
+        // stream data: holding it across the write would stall a producer that is waiting for a
+        // response (the XMODEM ACK deadlock).
         FrameTap tap = new FrameTap(noRules, trace, Trace.Dir.APP_TO_PEER, new WireStats());
         process("junk[[SY", tap);
-        assertEquals(List.of("junk"), passedText());
+        assertEquals(List.of("junk[[SY"), passedText());
         process("NC:ACK]]\n", tap);
-        assertEquals(List.of("junk", "[[SYNC:ACK]]\n"), passedText());
+        assertEquals(List.of("junk[[SY", "NC:ACK]]\n"), passedText());
     }
 
     @Test
     void singleTrailingBracketIsForwardedImmediately() {
-        // 0x5B is an ordinary XMODEM data byte (one in 256 of every block). Parking a lone '['
-        // until the next write delayed real transfer data by a full sender retry cycle — a
-        // holdback no real serial driver produces. Only a run of two or more brackets can still
-        // open a frame and is worth holding.
+        // 0x5B is an ordinary XMODEM data byte (one in 256 of every block). No partial marker -
+        // one bracket or several - is parked until the next write: the sender may be waiting for
+        // an acknowledgement, so that next write may never come.
         FrameTap tap = new FrameTap(noRules, trace, Trace.Dir.APP_TO_PEER, new WireStats());
         byte[] block = {0x01, 0x01, (byte) 0xFE, 0x0A, '['};
         process(block, tap);
         assertPassedBytes(List.of(block));
         process("x", tap);
         assertPassedBytes(List.of(block, new byte[] {'x'}));
+    }
+
+    @Test
+    void blockEndingInDoubleBracketIsForwardedWithoutWaitingForAnotherWrite() {
+        // An XMODEM packet's last two bytes are the CRC. When they are "[[" the current tap holds
+        // them until the next write - but the sender is already waiting for this window's ACK and
+        // the receiver for the rest of the block, so no next write may ever come. The two bytes
+        // must be forwarded with the block, not parked across an application-level wait.
+        FrameTap tap = new FrameTap(noRules, trace, Trace.Dir.APP_TO_PEER, new WireStats());
+        byte[] packet = new byte[4103];
+        java.util.Arrays.fill(packet, (byte) 'a');
+        packet[packet.length - 2] = '[';
+        packet[packet.length - 1] = '[';
+        process(packet, tap);
+        assertPassedBytes(List.of(packet));
     }
 
     @Test
@@ -273,11 +288,10 @@ class FrameTapTest {
         FrameTap tap = new FrameTap(rules, trace, Trace.Dir.APP_TO_PEER, new WireStats());
         byte[] junk = {0x01, 0x02, 0x18, 0x0A, 0x5B, 0x5B};
         process(junk, tap);
-        // The trailing "[[" could still open a frame, so only the rest moves on.
-        assertPassedBytes(List.of(new byte[] {0x01, 0x02, 0x18, 0x0A}));
+        // The trailing "[[" is forwarded with the rest: no partial marker is held across writes.
+        assertPassedBytes(List.of(junk));
         process("\r\n", tap);
-        assertPassedBytes(
-                List.of(new byte[] {0x01, 0x02, 0x18, 0x0A}, new byte[] {0x5B, 0x5B, '\r', '\n'}));
+        assertPassedBytes(List.of(junk, new byte[] {'\r', '\n'}));
     }
 
     @Test

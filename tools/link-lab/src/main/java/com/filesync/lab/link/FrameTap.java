@@ -17,11 +17,16 @@ import java.util.List;
  * the line and must end with {@code ]]}. The same tolerance is used here, so stray bytes left
  * behind by a cancelled XMODEM session are ignored instead of breaking the stream.
  *
- * <p>Only bytes that can still become a frame start are ever held back: a trailing partial {@code
- * [[SYNC:} prefix at a chunk boundary, or a started frame waiting for its tail. Anything else -
- * including raw handshake bytes that arrive in the same chunk right after a frame - is forwarded
- * immediately, because a serial driver merges whatever is ready into one read and a real link does
- * not wait for a frame terminator before delivering the next byte.
+ * <p>Only a complete frame waiting for its tail is ever held back. A trailing partial {@code
+ * [[SYNC:} prefix is forwarded immediately: XMODEM payloads are arbitrary bytes, a packet's last
+ * two bytes are its CRC, and a CRC of {@code 0x5B5B} ends the packet in {@code "[["}. Holding that
+ * prefix until the next write deadlocks the window — the sender is already waiting for its
+ * acknowledgement and the receiver for the rest of the block, so no next write ever comes. Anything
+ * else - including raw handshake bytes that arrive in the same chunk right after a frame - is
+ * likewise forwarded immediately, because a serial driver merges whatever is ready into one read
+ * and a real link does not wait for a frame terminator before delivering the next byte. The cost is
+ * that a frame split *inside* its own start marker is not recognised by the tap; the frame still
+ * reaches the peer untouched, only the tamper rules miss it.
  */
 final class FrameTap {
 
@@ -67,13 +72,10 @@ final class FrameTap {
             }
             int idx = indexOf(data, pos, end, START);
             if (idx < 0) {
-                // Keep only the trailing bytes that could still open a frame in the next chunk.
-                int keep = trailingStartPrefix(data, pos, end);
-                sink.pass(data, pos, end - pos - keep);
-                if (keep > 0) {
-                    writeToPending(data, end - keep, keep);
-                    accumulating = true;
-                }
+                // No complete marker: everything here is ordinary stream data (or a prefix that
+                // might have become one). Forward it now; withholding a partial prefix across a
+                // write can deadlock a producer that is waiting for a response.
+                sink.pass(data, pos, end - pos);
                 pos = end;
                 continue;
             }
@@ -97,7 +99,7 @@ final class FrameTap {
             byte[] buf = pending.toByteArray();
             int tail = indexOf(buf, 0, buf.length, TAIL);
             if (tail < 0) {
-                if (!canStillOpenFrame(buf) || buf.length > MAX_FRAME_BYTES) {
+                if (!startsWithFrameMarker(buf) || buf.length > MAX_FRAME_BYTES) {
                     // Either a false start marker inside raw data, or a frame that never got its
                     // tail: hand the bytes to the peer instead of swallowing them.
                     pending.reset();
@@ -118,43 +120,17 @@ final class FrameTap {
         }
     }
 
-    /** Whether the buffer is still a frame start prefix or a frame waiting for its tail. */
-    private static boolean canStillOpenFrame(byte[] buf) {
-        if (buf.length == 0) {
+    /** Whether the buffer begins with a complete frame start marker. */
+    private static boolean startsWithFrameMarker(byte[] buf) {
+        if (buf.length < START.length) {
             return false;
         }
-        int compare = Math.min(buf.length, START.length);
-        for (int i = 0; i < compare; i++) {
+        for (int i = 0; i < START.length; i++) {
             if (buf[i] != START[i]) {
                 return false;
             }
         }
         return true;
-    }
-
-    /**
-     * Length of the trailing run of bytes that is a prefix of the start marker. A single {@code
-     * '['} is deliberately NOT held back: it is an ordinary XMODEM data byte (1-in-256 of every
-     * block), and parking it until the next write delays real transfer data by a whole sender
-     * retry cycle — a holdback no real serial driver produces. Frames still detected: the split
-     * has to land exactly after the first {@code '['} for a frame to slip past the tap, and the
-     * bytes still reach the peer untouched either way.
-     */
-    private static int trailingStartPrefix(byte[] data, int from, int to) {
-        int max = Math.min(START.length - 1, to - from);
-        for (int keep = max; keep >= 2; keep--) {
-            boolean match = true;
-            for (int i = 0; i < keep; i++) {
-                if (data[to - keep + i] != START[i]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                return keep;
-            }
-        }
-        return 0;
     }
 
     private void writeToPending(byte[] data, int off, int len) {

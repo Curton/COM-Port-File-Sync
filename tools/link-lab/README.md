@@ -179,9 +179,12 @@ on negotiation luck. `--roles auto` leaves the real negotiation in place.
 
 Frames are detected across read boundaries: a real driver merges ready bytes into one read, so a
 frame split over two reads - or a frame followed in the same read by raw bytes (the XMODEM `'C'`
-handshake byte right after an `ACK` frame) - is still detected as one frame, and only the longest
-prefix that can still open a frame is held back. Everything else passes through untouched, so the
-tap can never swallow raw transfer bytes (covered by `FrameTapTest`).
+handshake byte right after an `ACK` frame) - is still detected as one frame. A partial marker at the
+end of a write is **not** held back: an XMODEM block whose CRC happens to end in `[[` must pass
+through immediately, or the sender waits for a window ACK while the receiver waits for those two
+bytes (a deterministic 10 s stall per occurrence, reproduced by `TrailingBracketStallTest`).
+Everything else passes through untouched, so the tap can never swallow raw transfer bytes (covered
+by `FrameTapTest`).
 
 ## 4. Peer mode: the operator console
 
@@ -317,6 +320,8 @@ decides, and the tests follow whichever side won, so the election stays under te
 | `linkCycleLosesAndRecoversTheSession` | unplug → loss detection → re-plug → re-negotiation → resumed sync |
 | `syncSurvivesALossyWire` | 40 kB payload carried through a wire that really flips bits, with retries |
 | `aDroppedControlFrameIsRecoveredByReconnectingAndRetrying` | dropped `ACK` (tamper rule) → wedged exchange → disconnect/reconnect/retry |
+| `aWindowWhoseLastPacketEndsInDoubleBracketMustNotStall` | deterministic 10 Mbps stall: an XMODEM block ending in CRC `0x5B5B` (bytes `[[`) must not be held back by the frame tap |
+| `eightMegabytesCrossTheTenMegabitLink` | full app stack at 10 Mbps: one 8 MiB file, asserting no stall, no false disconnect and an intact copy |
 
 `SyncFeaturePathsTest` adds the sync-feature paths the scenarios above do not reach: rename
 propagation (hash-paired `FILE_RENAME` move instead of transfer+delete), the append-only tail
