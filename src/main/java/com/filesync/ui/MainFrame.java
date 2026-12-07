@@ -7,8 +7,11 @@ import com.filesync.serial.RoutingPortManager;
 import com.filesync.serial.SerialPortManager;
 import com.filesync.sync.FileSyncManager;
 import com.filesync.sync.SyncEventListener;
+import com.filesync.util.AppLocations;
+import com.filesync.util.SessionLogWriter;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.io.File;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import javax.swing.JCheckBox;
@@ -29,6 +32,7 @@ public class MainFrame extends JFrame {
     private final MainFrameState state;
     private final MainFrameComponents components;
     private final LogController logController;
+    private final SessionLogWriter sessionLog;
     private final SettingsDialog settingsDialog;
     private final ConnectionController connectionController;
     private final FolderController folderController;
@@ -59,6 +63,10 @@ public class MainFrame extends JFrame {
         components = new MainFrameComponents();
         logController = new LogController(components.getLogTextArea());
         logController.setSettingsManager(settings);
+        // Every line shown in the UI is also appended to a per-run file under ~/.filesync/logs,
+        // so a field failure (a transfer abort followed by a disconnect) can be diagnosed later.
+        sessionLog = new SessionLogWriter(AppLocations.logsDir());
+        logController.setSessionLog(sessionLog);
         settingsDialog = new SettingsDialog();
 
         syncController =
@@ -121,6 +129,12 @@ public class MainFrame extends JFrame {
         // First log line: the combined-log merger pairs both peers' logs by timestamp, so the
         // build each side runs is visible side by side in the merged file.
         logController.log("COM Port File Sync v" + appVersion);
+        File sessionLogFile = sessionLog.file();
+        logController.log(
+                "Session log: "
+                        + (sessionLogFile != null
+                                ? sessionLogFile.getAbsolutePath()
+                                : "unavailable"));
         if (!pluginRegistry.isEmpty()) {
             logController.log("Loaded " + pluginRegistry.size() + " link plugin(s)");
         }
@@ -207,6 +221,9 @@ public class MainFrame extends JFrame {
         if (eventBus != null && eventBusListener != null) {
             eventBus.unregister(eventBusListener);
         }
+        // Every line is flushed as it is written; the close only releases the file handle before
+        // the teardown thread outlives the window.
+        sessionLog.close();
         // Closing the port can wait on a driver whose read is parked, and the disconnect notice
         // can wait on a busy wire. Neither may block windowClosing(): that would make the window
         // itself impossible to close. The thread is a daemon, so EXIT_ON_CLOSE does not wait for

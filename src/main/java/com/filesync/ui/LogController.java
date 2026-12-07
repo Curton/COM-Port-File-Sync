@@ -1,6 +1,7 @@
 package com.filesync.ui;
 
 import com.filesync.config.SettingsManager;
+import com.filesync.util.SessionLogWriter;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import javax.swing.JTextArea;
@@ -17,6 +18,12 @@ public class LogController {
     private boolean debugModeEnabled;
 
     /**
+     * Optional persistent sink for the same lines shown in the UI. Wired by {@code MainFrame} in
+     * production; tests leave it null so they never write into the real {@code ~/.filesync}.
+     */
+    private SessionLogWriter sessionLog;
+
+    /**
      * Mirror of the log document kept for thread-safe reads (e.g. by the remote peer's log request,
      * which runs on the serial listener thread and must not touch the JTextArea).
      */
@@ -24,6 +31,10 @@ public class LogController {
 
     public LogController(JTextArea logTextArea) {
         this.logTextArea = logTextArea;
+    }
+
+    public void setSessionLog(SessionLogWriter sessionLog) {
+        this.sessionLog = sessionLog;
     }
 
     public void setSettingsManager(SettingsManager settings) {
@@ -46,6 +57,7 @@ public class LogController {
             return;
         }
         String line = timestampedLine(message);
+        appendToSessionLog(line);
         SwingUtilities.invokeLater(
                 () -> {
                     appendToLogBuffer(line);
@@ -60,8 +72,16 @@ public class LogController {
      */
     public void logMarker(String message) {
         String line = timestampedLine(message);
+        appendToSessionLog(line);
         appendToLogBuffer(line);
         SwingUtilities.invokeLater(() -> appendLineToUi(line));
+    }
+
+    /** File writes stay on the calling thread: the EDT must never wait on disk I/O. */
+    private void appendToSessionLog(String line) {
+        if (sessionLog != null) {
+            sessionLog.append(line);
+        }
     }
 
     private static String timestampedLine(String message) {

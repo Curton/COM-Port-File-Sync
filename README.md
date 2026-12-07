@@ -65,6 +65,7 @@ Review the plan before anything is written:
 - **Locked Files Are Handled, Not Fatal** - A destination file held open by another program is queued with retry / skip / skip-all controls, and the rest of the sync continues. The reverse case differs: if a file on the *sender* cannot be read, the transfer of that file can fail and end the session rather than skipping quietly
 - **Save Combined Log** - Right-click the log area to fetch the other machine's log and save a merged, [LOCAL]/[REMOTE]-tagged copy (combined_log_yyyyMMdd_HHmmss.txt) into the selected sync folder. Only the sender can do this, and only while connected and not transferring. Timestamps are aligned using time-sync markers; if no markers are available the merger falls back to plain time-of-day ordering
 - **Debug Mode** - Optional detailed logging from the settings dialog
+- **Automatic Session Logs** - Every line shown in the log area is also appended to `~/.filesync/logs/session-yyyyMMdd-HHmmss-SSS.log`, one file per run, keeping the newest ten. The log path is printed at startup; attach the file when reporting a failure that scrolled out of view
 
 ### Shared Text
 - **Manual Send** - Click "Send Text" to push the contents of the shared text area to the other machine
