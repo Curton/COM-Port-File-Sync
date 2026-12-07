@@ -142,6 +142,23 @@ class FrameTapTest {
     }
 
     @Test
+    void rawBytesEndingInTailAfterAFrameAreNotTreatedAsAFrame() {
+        List<TamperRule> rules = List.of(new TamperRule("ACK", 1, TamperRule.Action.DROP, 0, null));
+        FrameTap tap = new FrameTap(rules, trace, Trace.Dir.APP_TO_PEER, new WireStats());
+        process("[[SYNC:PING]]\nraw]]\n", tap);
+        assertEquals(List.of("[[SYNC:PING]]\n", "raw]]\n"), passedText());
+        assertEquals(1, traceLines.stream().filter(l -> l.contains("FRAME ")).count());
+    }
+
+    @Test
+    void rawBytesBetweenTwoFramesInOneChunkPassThroughUntouched() {
+        List<TamperRule> rules = List.of(new TamperRule("ACK", 1, TamperRule.Action.DROP, 0, null));
+        FrameTap tap = new FrameTap(rules, trace, Trace.Dir.APP_TO_PEER, new WireStats());
+        process("[[SYNC:PING]]\nraw[[SYNC:ACK]]\n", tap);
+        assertEquals(List.of("[[SYNC:PING]]\n", "raw"), passedText());
+    }
+
+    @Test
     void blockDataWithBracketBytesPassesThrough() {
         // XMODEM block payloads are arbitrary bytes. A trailing run of brackets is forwarded with
         // the block: the sender may be waiting for an acknowledgement, so no next chunk is

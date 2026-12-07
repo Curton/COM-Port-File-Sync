@@ -97,6 +97,23 @@ final class FrameTap {
     private void drain(Sink sink) {
         while (accumulating) {
             byte[] buf = pending.toByteArray();
+            if (!startsWithFrameMarker(buf)) {
+                // Non-frame bytes left behind after a previous frame: forward everything before
+                // the next complete marker instead of letting a raw "]]\n" turn them into a frame.
+                int nextStart = indexOf(buf, 0, buf.length, START);
+                if (nextStart < 0) {
+                    pending.reset();
+                    accumulating = false;
+                    sink.pass(buf, 0, buf.length);
+                    return;
+                }
+                if (nextStart > 0) {
+                    sink.pass(buf, 0, nextStart);
+                    pending.reset();
+                    pending.write(buf, nextStart, buf.length - nextStart);
+                    continue;
+                }
+            }
             int tail = indexOf(buf, 0, buf.length, TAIL);
             if (tail < 0) {
                 if (!startsWithFrameMarker(buf) || buf.length > MAX_FRAME_BYTES) {
