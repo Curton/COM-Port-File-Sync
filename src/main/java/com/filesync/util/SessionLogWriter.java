@@ -31,6 +31,7 @@ public final class SessionLogWriter implements AutoCloseable {
     private BufferedWriter writer;
     private File file;
     private boolean disabled;
+    private boolean closed;
 
     public SessionLogWriter(File directory) {
         this.directory = directory;
@@ -38,7 +39,7 @@ public final class SessionLogWriter implements AutoCloseable {
 
     /** Appends one already timestamped line; I/O failures only disable this writer. */
     public synchronized void append(String line) {
-        if (disabled || line == null) {
+        if (disabled || closed || line == null) {
             return;
         }
         try {
@@ -61,6 +62,9 @@ public final class SessionLogWriter implements AutoCloseable {
     }
 
     private void open() throws IOException {
+        if (directory == null) {
+            throw new IOException("log directory is null");
+        }
         if (!directory.exists() && !directory.mkdirs()) {
             throw new IOException("cannot create log directory " + directory);
         }
@@ -80,7 +84,12 @@ public final class SessionLogWriter implements AutoCloseable {
     private void purgeOldSessions() {
         File[] files =
                 directory.listFiles(
-                        (dir, name) -> name.startsWith(PREFIX) && name.endsWith(SUFFIX));
+                        file -> {
+                            String name = file.getName();
+                            return file.isFile()
+                                    && name.startsWith(PREFIX)
+                                    && name.endsWith(SUFFIX);
+                        });
         if (files == null || files.length < KEEP_FILES) {
             return;
         }
@@ -93,6 +102,7 @@ public final class SessionLogWriter implements AutoCloseable {
 
     @Override
     public synchronized void close() {
+        closed = true;
         if (writer != null) {
             try {
                 writer.close();

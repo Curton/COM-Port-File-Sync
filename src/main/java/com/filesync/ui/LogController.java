@@ -77,7 +77,10 @@ public class LogController {
         SwingUtilities.invokeLater(() -> appendLineToUi(line));
     }
 
-    /** File writes stay on the calling thread: the EDT must never wait on disk I/O. */
+    /**
+     * Write on the caller thread rather than queueing onto the EDT, so background log traffic does
+     * not push disk I/O onto the event-dispatch thread.
+     */
     private void appendToSessionLog(String line) {
         if (sessionLog != null) {
             sessionLog.append(line);

@@ -84,6 +84,22 @@ class SessionLogWriterTest {
     }
 
     @Test
+    void appendAfterCloseIsIgnoredAndDoesNotReopenAFile() throws Exception {
+        SessionLogWriter writer = new SessionLogWriter(tempDir.toFile());
+        writer.append("before close\n");
+        File created = writer.file();
+        assertNotNull(created);
+        writer.close();
+
+        writer.append("after close\n");
+
+        assertEquals("before close\n", Files.readString(created.toPath(), StandardCharsets.UTF_8));
+        try (var stream = Files.list(tempDir)) {
+            assertEquals(1, stream.count(), "closing must not allow a second session file");
+        }
+    }
+
+    @Test
     void concurrentAppendsNeverInterleaveLines() throws Exception {
         SessionLogWriter writer = new SessionLogWriter(tempDir.toFile());
         int threads = 4;
