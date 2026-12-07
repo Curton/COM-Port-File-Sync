@@ -31,6 +31,17 @@ public final class WireChannel implements AutoCloseable {
     private static final int READY_BYTES = 64 * 1024;
     private static final int PUMP_CHUNK = 16 * 1024;
 
+    /**
+     * One transient device write error must not silently kill the outbound direction: a virtual
+     * port under sustained load can surface a driver hiccup while the application still has bytes
+     * waiting. Retry the same scheduled chunk a few times before declaring the channel dead; a
+     * genuinely closed port fails every attempt, and the channel is then closed so the protocol
+     * layer sees a dead port instead of a one-way link that only starves.
+     */
+    private static final int MAX_TRANSIENT_WRITE_FAILURES = 3;
+
+    private static final long WRITE_RETRY_PAUSE_NANOS = 100_000_000L;
+
     /** Raw wire-order dump, off by default; see {@code -Dlinklab.hexdump=true}. */
     private static final boolean WIRE_DUMP = Boolean.getBoolean("linklab.hexdump");
 
@@ -315,28 +326,63 @@ public final class WireChannel implements AutoCloseable {
 
     private void writerLoop() {
         byte[] buf = new byte[8192];
-        try {
-            while (!closed) {
-                long now = System.nanoTime();
-                int n = schedule.takeDue(buf, 0, buf.length, now);
-                if (n > 0) {
-                    deviceOut.write(buf, 0, n);
-                    deviceOut.flush();
-                    stats.onReleased(n);
-                    continue;
+        while (!closed) {
+            long now = System.nanoTime();
+            int n = schedule.takeDue(buf, 0, buf.length, now);
+            if (n > 0) {
+                if (!writeToDevice(buf, n)) {
+                    return;
                 }
-                long next = schedule.nextDueNanos();
-                if (next == Long.MAX_VALUE) {
-                    LockSupport.parkNanos(500_000);
-                } else {
-                    LockSupport.parkNanos(Math.max(50_000, Math.min(next - now, 1_000_000)));
-                }
+                stats.onReleased(n);
+                continue;
             }
-        } catch (IOException e) {
-            if (!closed) {
-                trace.wire(dir, "device write failed: " + e.getMessage());
+            long next = schedule.nextDueNanos();
+            if (next == Long.MAX_VALUE) {
+                LockSupport.parkNanos(500_000);
+            } else {
+                LockSupport.parkNanos(Math.max(50_000, Math.min(next - now, 1_000_000)));
             }
         }
+    }
+
+    /**
+     * Writes one chunk that was already removed from the schedule, retrying transient device
+     * failures instead of abandoning the direction. The real port is opened with a blocking write
+     * timeout, so a timeout should not occur; an exception here means the driver refused the write
+     * (or the port is closing). A retry can duplicate a chunk the driver partially accepted, but
+     * the alternative — silently keeping the schedule alive while nothing reaches the peer — is the
+     * failure this guard exists to prevent. Persistent failure closes the channel so the protocol
+     * layer fails fast rather than starving.
+     */
+    private boolean writeToDevice(byte[] buf, int n) {
+        int failures = 0;
+        while (!closed) {
+            try {
+                deviceOut.write(buf, 0, n);
+                deviceOut.flush();
+                return true;
+            } catch (IOException e) {
+                if (closed) {
+                    return false;
+                }
+                failures++;
+                trace.wire(
+                        dir,
+                        "device write failed ("
+                                + failures
+                                + "/"
+                                + MAX_TRANSIENT_WRITE_FAILURES
+                                + "): "
+                                + e.getMessage());
+                if (failures >= MAX_TRANSIENT_WRITE_FAILURES) {
+                    trace.wire(dir, "device write failed permanently; closing the channel");
+                    close();
+                    return false;
+                }
+                LockSupport.parkNanos(WRITE_RETRY_PAUSE_NANOS);
+            }
+        }
+        return false;
     }
 
     private void pumpReady() {
@@ -404,6 +450,11 @@ public final class WireChannel implements AutoCloseable {
         } finally {
             readyLock.unlock();
         }
+    }
+
+    /** True once the channel is closed, including the writer giving up on a dead device. */
+    public boolean isClosed() {
+        return closed;
     }
 
     @Override

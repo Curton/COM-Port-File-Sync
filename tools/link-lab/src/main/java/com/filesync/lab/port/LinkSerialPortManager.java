@@ -30,6 +30,15 @@ public final class LinkSerialPortManager extends SerialPortManager {
     private static final int POLL_INTERVAL_MS = 1;
 
     /**
+     * Writes to a real port block instead of timing out. A high-rate emulated link pushes bytes
+     * into the peer's driver faster than it drains, and the 5 s write timeout then turns ordinary
+     * backpressure into an IOException that used to kill the outbound direction. With 0 (infinite)
+     * the writer waits for the peer, exactly like a driver with flow control; closing the port
+     * still tears it down.
+     */
+    private static final int WRITE_TIMEOUT_MS = 0;
+
+    /**
      * Raw byte trace, off by default. Set {@code -Dlinklab.hexdump=true} to dump every byte the app
      * writes and reads as hex lines; it is the only way to see what actually sat on the line when a
      * protocol-level failure ("too many errors", "stray data") is the only symptom.
@@ -100,7 +109,7 @@ public final class LinkSerialPortManager extends SerialPortManager {
                 port.setComPortTimeouts(
                         SerialPort.TIMEOUT_READ_SEMI_BLOCKING,
                         DEFAULT_TIMEOUT_MS,
-                        DEFAULT_TIMEOUT_MS);
+                        WRITE_TIMEOUT_MS);
                 if (port.openPort()) {
                     this.serialPort = port;
                     this.portName = portName;
@@ -401,8 +410,10 @@ public final class LinkSerialPortManager extends SerialPortManager {
     public void setReadTimeout(int timeoutMs) {
         this.readTimeoutMs = timeoutMs;
         if (serialPort != null) {
+            // Only the read side may change: a narrowing command-wait slice must not shorten the
+            // write timeout under a concurrent high-rate block write.
             serialPort.setComPortTimeouts(
-                    SerialPort.TIMEOUT_READ_SEMI_BLOCKING, timeoutMs, timeoutMs);
+                    SerialPort.TIMEOUT_READ_SEMI_BLOCKING, timeoutMs, WRITE_TIMEOUT_MS);
         }
     }
 
@@ -484,14 +495,14 @@ public final class LinkSerialPortManager extends SerialPortManager {
     }
 
     private OutputStream requireOutbound() throws IOException {
-        if (!open || outbound == null) {
+        if (!open || outbound == null || outbound.isClosed()) {
             throw new IOException("Serial port is not open");
         }
         return outbound.writeStream();
     }
 
     private InputStream requireInbound() throws IOException {
-        if (!open || inbound == null) {
+        if (!open || inbound == null || inbound.isClosed()) {
             throw new IOException("Serial port is not open");
         }
         return inbound.readStream();

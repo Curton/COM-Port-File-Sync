@@ -1091,6 +1091,9 @@ public class SyncCoordinator {
                 eventBus.post(new SyncEvent.LogEvent("Batch received successfully"));
             }
         } finally {
+            // Same liveness stamp as the single-file path: the session just ended, so the
+            // watchdog must count silence from here rather than from the last received block.
+            touchHeartbeat();
             syncing.set(false);
             onSyncIdle.run();
         }
@@ -1123,13 +1126,17 @@ public class SyncCoordinator {
         try {
             String relativePath = transfer.receive();
             pendingFileWriteService.markWritten(relativePath);
-            touchHeartbeat();
             flushSharedTextBetweenOperations();
         } catch (FileWriteException e) {
             // The transfer succeeded but the target file is locked by another program: queue it
             // for a user decision instead of dropping it or tearing down the connection.
             lockedTarget = e;
         } finally {
+            // A transfer that just ended — success or failure — proves the peer was on the line.
+            // Stamp liveness here, before the watchdog can measure silence from the last block:
+            // a failed transfer's salvage/decode can take long enough that the stale timestamp
+            // would otherwise declare the just-recovered link lost.
+            touchHeartbeat();
             // Cleared on every exit path, success included: the sender sends no CMD_SYNC_COMPLETE
             // for a single file, so a flag left set would keep the receiver's Sync Control button
             // in its Cancel state and suppress heartbeats and connection-loss detection for the

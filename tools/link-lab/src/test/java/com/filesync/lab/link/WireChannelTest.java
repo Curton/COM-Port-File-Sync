@@ -238,6 +238,86 @@ class WireChannelTest {
         return new Trace(false, (File) null);
     }
 
+    @Test
+    @Timeout(30)
+    void transientDeviceWriteFailureIsRetriedInsteadOfKillingTheDirection() throws Exception {
+        WireModel model = new WireModel().baud(2_000_000).latencyMillis(0);
+        FlakySink device = new FlakySink(1);
+        WireChannel channel =
+                WireChannel.outbound(Trace.Dir.PEER_TO_APP, trace(), model, List.of(), 1, device);
+        byte[] payload = new byte[5_000];
+        fillPattern(payload);
+
+        channel.writeStream().write(payload);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (device.size() < payload.length && System.nanoTime() < deadline) {
+            Thread.sleep(2);
+        }
+        channel.close();
+
+        assertEquals(payload.length, device.size(), "the retried chunk must still arrive");
+        assertArrayEquals(payload, device.bytes());
+        assertEquals(1, device.failedWrites());
+    }
+
+    @Test
+    @Timeout(30)
+    void persistentDeviceWriteFailureClosesTheChannelInsteadOfStarving() throws Exception {
+        WireModel model = new WireModel().baud(2_000_000).latencyMillis(0);
+        FlakySink device = new FlakySink(Integer.MAX_VALUE);
+        WireChannel channel =
+                WireChannel.outbound(Trace.Dir.PEER_TO_APP, trace(), model, List.of(), 1, device);
+        try {
+            channel.writeStream().write(new byte[1_000]);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!channel.isClosed() && System.nanoTime() < deadline) {
+                Thread.sleep(2);
+            }
+            assertTrue(channel.isClosed(), "a dead device must close the channel");
+        } finally {
+            channel.close();
+        }
+        assertEquals(0, device.size());
+    }
+
+    /** A device stream that rejects the first {@code failuresBeforeSuccess} writes. */
+    static final class FlakySink extends OutputStream {
+        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        private int failuresRemaining;
+        private int failedWrites;
+
+        FlakySink(int failuresBeforeSuccess) {
+            this.failuresRemaining = failuresBeforeSuccess;
+        }
+
+        @Override
+        public synchronized void write(int b) throws IOException {
+            write(new byte[] {(byte) b}, 0, 1);
+        }
+
+        @Override
+        public synchronized void write(byte[] b, int off, int len) throws IOException {
+            if (failuresRemaining > 0) {
+                failuresRemaining--;
+                failedWrites++;
+                throw new IOException("transient device failure");
+            }
+            buffer.write(b, off, len);
+        }
+
+        synchronized byte[] bytes() {
+            return buffer.toByteArray();
+        }
+
+        synchronized int size() {
+            return buffer.size();
+        }
+
+        synchronized int failedWrites() {
+            return failedWrites;
+        }
+    }
+
     /** Presents a {@link Sink} as the device input end for inbound channels. */
     private static final class SinkBackedInput extends InputStream {
         private final Sink sink;

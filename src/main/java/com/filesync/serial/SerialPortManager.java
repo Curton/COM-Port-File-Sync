@@ -32,6 +32,13 @@ public class SerialPortManager {
     private int parity;
 
     /**
+     * Write timeout kept separate from the read timeout. {@link #setReadTimeout(int)} narrows the
+     * native read timeout for a synchronous command wait; overwriting the write timeout with the
+     * same slice would make a concurrent block write fail on a short poll window.
+     */
+    private int writeTimeoutMs = DEFAULT_TIMEOUT_MS;
+
+    /**
      * Monotonic port-session epoch, bumped on every successful open and on every close. Loops that
      * live across a teardown (e.g. an XMODEM transfer between blocks) capture it and abort when it
      * changes, so a thread from a dead session cannot keep reading from and writing to a reopened
@@ -80,9 +87,7 @@ public class SerialPortManager {
                 serialPort.setNumStopBits(stopBits);
                 serialPort.setParity(parity);
                 serialPort.setComPortTimeouts(
-                        SerialPort.TIMEOUT_READ_SEMI_BLOCKING,
-                        DEFAULT_TIMEOUT_MS,
-                        DEFAULT_TIMEOUT_MS);
+                        SerialPort.TIMEOUT_READ_SEMI_BLOCKING, DEFAULT_TIMEOUT_MS, writeTimeoutMs);
 
                 if (serialPort.openPort()) {
                     inputStream = serialPort.getInputStream();
@@ -330,8 +335,10 @@ public class SerialPortManager {
     /** Set read timeout */
     public void setReadTimeout(int timeoutMs) {
         if (serialPort != null) {
+            // Read-only on purpose: the write timeout is a separate budget and must survive a
+            // temporary command-read slice.
             serialPort.setComPortTimeouts(
-                    SerialPort.TIMEOUT_READ_SEMI_BLOCKING, timeoutMs, timeoutMs);
+                    SerialPort.TIMEOUT_READ_SEMI_BLOCKING, timeoutMs, writeTimeoutMs);
         }
     }
 
