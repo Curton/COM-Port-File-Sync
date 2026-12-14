@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * Implements XMODEM protocol for reliable file transfer over serial port. Uses 4096-byte blocks for
@@ -122,6 +123,7 @@ public class XModemTransfer {
     // makes the sender keep streaming into a session that has already given up.
     private static final int CAN_RESEND_ATTEMPTS = 3;
     private static final int CAN_RESEND_INTERVAL_MS = 50;
+    private static final int MAX_UNEXPECTED_CONTROL_FRAMES = 2;
 
     private final SerialPortManager serialPort;
     // Volatile: wired once by SyncProtocol/FileSyncManager before any transfer thread exists, but
@@ -131,6 +133,7 @@ public class XModemTransfer {
     private volatile BlockBoundaryHook blockBoundaryHook;
     private volatile ReceiveBoundaryHook receiveBoundaryHook;
     private volatile Consumer<String> interleavedFrameHandler;
+    private volatile Function<String, InterleavedFrameOutcome> interleavedFrameClassifier;
 
     /**
      * One byte read past a lone '[' at the header position and pushed back for the next
@@ -273,6 +276,11 @@ public class XModemTransfer {
         this.interleavedFrameHandler = handler;
     }
 
+    public void setInterleavedFrameClassifier(
+            Function<String, InterleavedFrameOutcome> classifier) {
+        this.interleavedFrameClassifier = classifier;
+    }
+
     /** Send data using XMODEM protocol (supports 4096/1024/128-byte blocks) */
     public boolean send(byte[] data) throws IOException {
         cancelSignalled = false;
@@ -326,7 +334,12 @@ public class XModemTransfer {
 
         // Send EOT and wait for ACK
         if (!sendEOT()) {
-            reportError("Failed to complete transfer: EOT not acknowledged");
+            if (cancelSignalled) {
+                // The receiver aborted at the EOT position: an expected outcome, not a failure.
+                reportCancelled("Transfer cancelled by receiver");
+            } else {
+                reportError("Failed to complete transfer: EOT not acknowledged");
+            }
             return false;
         }
 
@@ -352,6 +365,7 @@ public class XModemTransfer {
 
         while (dataOffset < data.length) {
             assertSessionCurrent();
+            assertTransferNotInterrupted();
             int remaining = data.length - dataOffset;
 
             // Choose block size: prefer 4K, then 1K, fall back to 128-byte for tiny tails
@@ -431,6 +445,7 @@ public class XModemTransfer {
 
         while (dataOffset < data.length || !inFlight.isEmpty()) {
             assertSessionCurrent();
+            assertTransferNotInterrupted();
 
             // Fill: stream new windows while the in-flight budget allows. The oldest window's
             // acknowledgement is still in flight while these blocks go out.
@@ -458,6 +473,7 @@ public class XModemTransfer {
 
                 SendWindow window = new SendWindow(packets, blockNumbers, payloadBytes, count);
                 for (byte[] packet : packets) {
+                    assertTransferNotInterrupted();
                     serialPort.write(packet);
                 }
                 window.roundStartedAt = System.currentTimeMillis();
@@ -615,6 +631,7 @@ public class XModemTransfer {
                 if (window.acknowledged[i]) {
                     continue;
                 }
+                assertTransferNotInterrupted();
                 serialPort.write(window.packets.get(i));
                 resent = true;
             }
@@ -761,20 +778,35 @@ public class XModemTransfer {
 
         int expectedBlockNumber = 1;
         int retryCount = 0;
+        int unexpectedControlFrames = 0;
         long written = 0;
         boolean transferCompleted = false;
+        long headerDeadline = System.currentTimeMillis() + TIMEOUT_MS;
+        boolean keepHeaderDeadline = false;
 
         try {
             while (true) {
                 assertSessionCurrent();
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Read interrupted");
+                }
+                if (!keepHeaderDeadline) {
+                    headerDeadline = System.currentTimeMillis() + TIMEOUT_MS;
+                }
+                keepHeaderDeadline = false;
                 // With an acknowledgement owed, the wait for the next header doubles as the
                 // decision point: a sender that is still inside its window has the header on the
                 // wire already, so a quiet beat here means the window ended. Answering immediately
                 // would put one response back on the line per block — exactly the reverse traffic
                 // this deferral exists to remove.
-                int header = readByteWithTimeout(owedAck >= 0 ? ACK_FLUSH_QUIET_MS : TIMEOUT_MS);
+                int waitMs =
+                        owedAck >= 0
+                                ? ACK_FLUSH_QUIET_MS
+                                : (int) Math.max(1, headerDeadline - System.currentTimeMillis());
+                int header = readByteWithTimeout(waitMs);
                 if (header < 0 && owedAck >= 0) {
                     flushOwedAck();
+                    headerDeadline = System.currentTimeMillis() + TIMEOUT_MS;
                     header = readByteWithTimeout(TIMEOUT_MS);
                 }
 
@@ -803,8 +835,32 @@ public class XModemTransfer {
                     // "truncated line" without consuming a retry — wedging the session forever.
                     int second = readByteWithTimeout(INTERLEAVE_ACK_TIMEOUT_MS);
                     if (second == FRAME_START_BYTE) {
-                        if (consumeInterleavedFrameAfterSecondBracket()) {
+                        InterleavedFrameOutcome outcome =
+                                consumeInterleavedFrameAfterSecondBracket();
+                        if (outcome == InterleavedFrameOutcome.CANCEL) {
+                            cancelSignalled = true;
+                            reportCancelled("Transfer cancelled by sender");
+                            return -1;
+                        }
+                        if (outcome == InterleavedFrameOutcome.HANDLED) {
+                            unexpectedControlFrames = 0;
                             writeResponse(ACK, WINDOW_ACK_FILLER);
+                        } else {
+                            if (outcome == InterleavedFrameOutcome.UNEXPECTED
+                                    && ++unexpectedControlFrames >= MAX_UNEXPECTED_CONTROL_FRAMES) {
+                                reportError("Peer is no longer sending blocks, aborting transfer");
+                                sendCancelIfSessionCurrent();
+                                return -1;
+                            }
+                            retryCount++;
+                            if (retryCount > MAX_RETRIES) {
+                                reportError(
+                                        "Too many errors, aborting transfer"
+                                                + rejectedHeaderDetail());
+                                sendCancelIfSessionCurrent();
+                                return -1;
+                            }
+                            keepHeaderDeadline = true;
                         }
                         continue;
                     }
@@ -946,6 +1002,7 @@ public class XModemTransfer {
                     }
                     expectedBlockNumber++;
                     retryCount = 0;
+                    unexpectedControlFrames = 0;
                     boolean acked = acknowledgeBlock(blockNum);
                     totalBytesTransferred += blockSize;
                     reportProgress(
@@ -1032,6 +1089,7 @@ public class XModemTransfer {
         // keeps both ends on the classic path.
         while (serialPort.available() > 0) {
             assertSessionCurrent();
+            assertTransferNotInterrupted();
             if (acceptHandshakeByte(readBufferedByteConsumingFrames())) {
                 return true;
             }
@@ -1039,6 +1097,7 @@ public class XModemTransfer {
 
         while (System.currentTimeMillis() - startTime < HANDSHAKE_TIMEOUT_MS) {
             assertSessionCurrent();
+            assertTransferNotInterrupted();
             if (acceptHandshakeByte(readResponseByteConsumingFrames(1000))) {
                 return true;
             }
@@ -1086,6 +1145,7 @@ public class XModemTransfer {
                 Thread.sleep(HANDSHAKE_DRAIN_PAUSE_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                throw new IOException("Transfer interrupted");
             }
         }
 
@@ -1093,6 +1153,7 @@ public class XModemTransfer {
         // frames are consumed whole so their bracket prefix cannot poison the block ACK reads.
         while (serialPort.available() > 0) {
             assertSessionCurrent();
+            assertTransferNotInterrupted();
             int b = readBufferedByteConsumingFrames();
             if (b >= 0 && b != C && b != NAK) {
                 // Unexpected byte, stop draining
@@ -1187,6 +1248,7 @@ public class XModemTransfer {
 
         for (int retry = 0; retry < MAX_RETRIES; retry++) {
             assertSessionCurrent();
+            assertTransferNotInterrupted();
             // Clear any stale 'C' chars before sending (especially on retry). A queued
             // receiver-originated frame is consumed whole: nibbling only its first byte here
             // would leave a de-bracketed line that desynchronizes every later response read.
@@ -1221,11 +1283,16 @@ public class XModemTransfer {
 
     private boolean sendEOT() throws IOException {
         for (int retry = 0; retry < MAX_RETRIES; retry++) {
+            assertTransferNotInterrupted();
             serialPort.write(EOT);
             int response = readResponseByteConsumingFrames(TIMEOUT_MS);
             if (response == ACK) {
                 consumeWindowedTrailer();
                 return true;
+            }
+            if (response == CAN) {
+                cancelSignalled = true;
+                return false;
             }
             if (response == C) {
                 noteStraggler("the EOT ACK position");
@@ -1280,21 +1347,21 @@ public class XModemTransfer {
 
     /**
      * Read the rest of an interleaved frame line — the leading {@code "[["} was already consumed at
-     * the block-header position — and hand the complete line to the handler.
+     * the block-header position — and classify the complete line.
      *
-     * <p>A handler failure is swallowed: this runs inside the receive loop, so letting it escape
-     * would skip the frame's ACK (making the sender retry or abandon the interleave) and abort the
-     * file session. A bad interleaved frame must only ever cost the frame itself.
+     * <p>A classifier/handler failure is swallowed: this runs inside the receive loop, so letting it
+     * escape would skip the frame's ACK (making the sender retry or abandon the interleave) and
+     * abort the file session. A bad interleaved frame must only ever cost the frame itself.
      *
-     * @return false when the line is truncated or implausibly long, leaving the frame
-     *     unacknowledged so the sender resends or gives up
+     * @return the classifier's verdict, or {@code null} when the line is truncated or implausibly
+     *     long: the frame is then left unacknowledged so the sender resends or gives up
      */
-    private boolean consumeInterleavedFrameAfterSecondBracket() throws IOException {
+    private InterleavedFrameOutcome consumeInterleavedFrameAfterSecondBracket() throws IOException {
         ByteArrayOutputStream lineBytes = new ByteArrayOutputStream();
         while (true) {
             int b = readByteWithTimeout(INTERLEAVE_ACK_TIMEOUT_MS);
             if (b == -1) {
-                return false;
+                return null;
             }
             if (b == '\n') {
                 break;
@@ -1304,18 +1371,26 @@ public class XModemTransfer {
             }
             lineBytes.write(b);
             if (lineBytes.size() > MAX_INTERLEAVED_FRAME_BYTES) {
-                return false;
+                return null;
+            }
+        }
+        String line = "[[" + lineBytes.toString(StandardCharsets.UTF_8.name());
+        if (interleavedFrameClassifier != null) {
+            try {
+                return interleavedFrameClassifier.apply(line);
+            } catch (RuntimeException e) {
+                // Contained on purpose: the frame is still ACKed and the session continues.
+                return InterleavedFrameOutcome.HANDLED;
             }
         }
         if (interleavedFrameHandler != null) {
-            String line = "[[" + lineBytes.toString(StandardCharsets.UTF_8.name());
             try {
                 interleavedFrameHandler.accept(line);
             } catch (RuntimeException e) {
                 // Contained on purpose: the frame is still ACKed and the session continues.
             }
         }
-        return true;
+        return InterleavedFrameOutcome.HANDLED;
     }
 
     public void sendCancelSignal() throws IOException {
@@ -1326,6 +1401,15 @@ public class XModemTransfer {
         // Send CAN twice to ensure it's received
         serialPort.write(CAN);
         serialPort.write(CAN);
+    }
+
+    /**
+     * Aborts the active send operation when the worker thread was interrupted (e.g. user cancel).
+     */
+    private static void assertTransferNotInterrupted() throws IOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new IOException("Transfer interrupted");
+        }
     }
 
     /** True while the port session this transfer started on is still the current one. */
@@ -1356,6 +1440,9 @@ public class XModemTransfer {
     }
 
     private int readByteWithTimeout(int timeoutMs) throws IOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new IOException("Read interrupted");
+        }
         if (pushedBackByte >= 0) {
             int value = pushedBackByte;
             pushedBackByte = -1;
@@ -1363,6 +1450,9 @@ public class XModemTransfer {
         }
         long startTime = System.currentTimeMillis();
         while (System.currentTimeMillis() - startTime < timeoutMs) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IOException("Read interrupted");
+            }
             if (serialPort.available() > 0) {
                 return serialPort.read() & 0xFF;
             }
@@ -1397,7 +1487,10 @@ public class XModemTransfer {
             if (second != (FRAME_START_BYTE & 0xFF)) {
                 return second;
             }
-            consumeInterleavedFrameAfterSecondBracket();
+            if (consumeInterleavedFrameAfterSecondBracket() == InterleavedFrameOutcome.CANCEL) {
+                cancelSignalled = true;
+                return CAN & 0xFF;
+            }
         }
         return -1;
     }
@@ -1443,7 +1536,10 @@ public class XModemTransfer {
                 }
                 return b;
             }
-            consumeInterleavedFrameAfterSecondBracket();
+            if (consumeInterleavedFrameAfterSecondBracket() == InterleavedFrameOutcome.CANCEL) {
+                cancelSignalled = true;
+                return CAN & 0xFF;
+            }
             // Frame consumed; keep waiting for the actual response byte.
         }
     }
@@ -1613,6 +1709,25 @@ public class XModemTransfer {
      */
     public boolean wasCancelSignalled() {
         return cancelSignalled;
+    }
+
+    /**
+     * Forgets a peer cancel recorded by an earlier transfer. A caller that can fail before the
+     * XMODEM phase (e.g. on a lost transfer ACK) resets it, so the cancel of a previous session is
+     * not reported against a failure that never reached the wire.
+     */
+    public void clearCancelSignalled() {
+        cancelSignalled = false;
+    }
+
+    /** Classification of a framed line encountered at an XMODEM block/response boundary. */
+    public enum InterleavedFrameOutcome {
+        /** Normal interleaved frame (e.g. SHARED_TEXT); ACK and keep waiting. */
+        HANDLED,
+        /** Peer sent a cancel frame; abort the XMODEM session as cancelled by peer. */
+        CANCEL,
+        /** Control-plane frame from an idle peer (e.g. HEARTBEAT); do not ACK or reset waits. */
+        UNEXPECTED
     }
 
     /** Outcome of a between-blocks interleave attempt. */

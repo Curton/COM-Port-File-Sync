@@ -803,6 +803,191 @@ class XModemTransferTest {
 
     @Test
     @Timeout(20)
+    void receiveAbortsAtOnceWhenTheFrameClassifierReportsACancel() throws IOException {
+        // A cancel frame can land exactly at the receive loop's block-header position (the sender
+        // writes it between blocks). Classified as a cancel, it must end the session right there as
+        // a peer cancel: the field failure was this frame being ACKed as a normal interleave, which
+        // left the receiver waiting for blocks that would never come while its XMODEM gate - and
+        // the heartbeat liveness check that depends on it - stayed closed.
+        RecordingTestSerialPortManager serialPort =
+                new RecordingTestSerialPortManager(
+                        "[[SYNC:CANCEL]]\n".getBytes(StandardCharsets.UTF_8));
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+        transfer.setInterleavedFrameClassifier(
+                line ->
+                        line.contains("CANCEL")
+                                ? XModemTransfer.InterleavedFrameOutcome.CANCEL
+                                : XModemTransfer.InterleavedFrameOutcome.HANDLED);
+        ByteArrayOutputStream sink = new ByteArrayOutputStream();
+
+        long startedAt = System.currentTimeMillis();
+        long written = transfer.receiveInto(1024, sink);
+        long elapsedMs = System.currentTimeMillis() - startedAt;
+
+        assertEquals(-1, written, "a cancel frame must report the transfer as aborted");
+        assertTrue(transfer.wasCancelSignalled(), "a cancel frame is a peer cancel, not an error");
+        assertTrue(
+                elapsedMs < 2_000,
+                "the abort must be immediate, not a wait for the next block: " + elapsedMs + "ms");
+        assertEquals(0, sink.size(), "nothing may be stored from an aborted transfer");
+        assertEquals(
+                0,
+                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.NAK}),
+                "the cancel frame must not be NAKed like a corrupt block header");
+        assertEquals(
+                0,
+                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.ACK}),
+                "a cancel frame must not be ACKed as a block-boundary interleave");
+    }
+
+    @Test
+    @Timeout(20)
+    void receiveDiscardsIdleControlFramesAndStillAcceptsTheNextBlock() throws IOException {
+        // A heartbeat is an idle peer's frame. It carries no block, so it must neither be ACKed as
+        // a block boundary (that ACK is read by the sender as a block acknowledgement) nor reset
+        // the retry budget. One stray frame must cost nothing: the block behind it still lands.
+        byte[] heartbeat = "[[SYNC:HEARTBEAT]]\n".getBytes(StandardCharsets.UTF_8);
+        byte[] payload = "still delivered".getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream stream = new ByteArrayOutputStream();
+        stream.writeBytes(heartbeat);
+        stream.writeBytes(buildSohFrame(payload));
+        RecordingTestSerialPortManager serialPort =
+                new RecordingTestSerialPortManager(stream.toByteArray());
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+        transfer.setInterleavedFrameClassifier(
+                line ->
+                        line.contains("HEARTBEAT")
+                                ? XModemTransfer.InterleavedFrameOutcome.UNEXPECTED
+                                : XModemTransfer.InterleavedFrameOutcome.HANDLED);
+        ByteArrayOutputStream sink = new ByteArrayOutputStream();
+
+        long written = transfer.receiveInto(payload.length, sink);
+
+        assertEquals(payload.length, written, "the block behind the heartbeat must arrive");
+        assertArrayEquals(payload, sink.toByteArray());
+        assertEquals(
+                2,
+                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.ACK}),
+                "only the block and the EOT are acknowledged, never the heartbeat");
+        assertEquals(
+                0,
+                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.NAK}),
+                "an idle peer's frame must not cost a retry");
+        assertFalse(transfer.wasCancelSignalled(), "a heartbeat is not a cancel");
+    }
+
+    @Test
+    @Timeout(20)
+    void receiveAbortsWhenOnlyIdleControlFramesArrive() throws IOException {
+        // The sender went idle (cancelled, or died) without ever finishing: nothing but heartbeats
+        // is left to read. The receive must give up quickly instead of holding the transfer gate -
+        // and with it the heartbeat liveness check - until the block timeout expires.
+        byte[] heartbeat = "[[SYNC:HEARTBEAT]]\n".getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream stream = new ByteArrayOutputStream();
+        stream.writeBytes(heartbeat);
+        stream.writeBytes(heartbeat);
+        RecordingTestSerialPortManager serialPort =
+                new RecordingTestSerialPortManager(stream.toByteArray());
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+        transfer.setInterleavedFrameClassifier(
+                line -> XModemTransfer.InterleavedFrameOutcome.UNEXPECTED);
+        ByteArrayOutputStream sink = new ByteArrayOutputStream();
+
+        long startedAt = System.currentTimeMillis();
+        long written = transfer.receiveInto(1024, sink);
+        long elapsedMs = System.currentTimeMillis() - startedAt;
+
+        assertEquals(-1, written, "a stalled sender must fail the receive");
+        assertTrue(
+                elapsedMs < 5_000,
+                "two idle frames must be enough to decide, took " + elapsedMs + "ms");
+        assertNotNull(transfer.getLastErrorMessage());
+        assertTrue(
+                transfer.getLastErrorMessage().contains("no longer sending blocks"),
+                "the abort must name the stalled sender: " + transfer.getLastErrorMessage());
+        assertEquals(
+                0,
+                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.ACK}),
+                "an idle peer's frame must not be acknowledged as a block boundary");
+        assertTrue(
+                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.CAN}) > 0,
+                "the sender must still be told to stop");
+    }
+
+    @Test
+    @Timeout(20)
+    void sendStopsWithinOneBlockWhenTheWorkerIsInterrupted() {
+        // The user's cancel interrupts the sender's worker. The send loop must notice at its next
+        // block boundary and stop writing, instead of pushing the rest of the payload into a
+        // receiver whose session is being cancelled - those orphaned blocks are what desynchronized
+        // the field session and cost the link.
+        byte[] payload = new byte[12 * 1024];
+        Arrays.fill(payload, (byte) 0x5A);
+        byte[] acks = new byte[257];
+        acks[0] = (byte) XModemTransfer.C; // the receiver's CRC-mode handshake
+        Arrays.fill(acks, 1, acks.length, (byte) XModemTransfer.ACK);
+        InterruptingTestSerialPortManager serialPort = new InterruptingTestSerialPortManager(acks);
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        long startedAt = System.currentTimeMillis();
+        assertThrows(IOException.class, () -> transfer.send(payload));
+        long elapsedMs = System.currentTimeMillis() - startedAt;
+        boolean interrupted = Thread.interrupted(); // clear the flag the port raised
+
+        assertTrue(interrupted, "the port must have interrupted the sending thread");
+        assertTrue(
+                elapsedMs < 2_000,
+                "an interrupted send must abort at once, took " + elapsedMs + "ms");
+        assertEquals(
+                1, serialPort.dataPackets.get(), "no block may be written after the interruption");
+    }
+
+    @Test
+    @Timeout(20)
+    void receiveStopsWaitingForTheNextBlockWhenInterrupted() throws Exception {
+        // A receive parked waiting for the next block must unwind on interrupt (link teardown or
+        // executor shutdown), not sit out the block timeout.
+        byte[] payload = "first block only".getBytes(StandardCharsets.UTF_8);
+        // Truncate the fixture's trailing EOT: the sender delivers one block and then stalls.
+        byte[] frame = buildSohFrame(payload);
+        frame = Arrays.copyOf(frame, frame.length - 1);
+        RecordingTestSerialPortManager serialPort = new RecordingTestSerialPortManager(frame);
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+        ByteArrayOutputStream sink = new ByteArrayOutputStream();
+        AtomicReference<IOException> failure = new AtomicReference<>();
+
+        Thread receiver =
+                new Thread(
+                        () -> {
+                            try {
+                                transfer.receiveInto(4096, sink);
+                            } catch (IOException e) {
+                                failure.set(e);
+                            }
+                        },
+                        "xmodem-receive-interrupt");
+        receiver.start();
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (System.currentTimeMillis() < deadline
+                && countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.ACK}) < 1) {
+            Thread.sleep(10);
+        }
+        assertTrue(
+                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.ACK}) >= 1,
+                "the first block must have been stored and acknowledged before the interrupt");
+
+        receiver.interrupt();
+        receiver.join(5_000);
+
+        assertFalse(receiver.isAlive(), "the receive must abort, not hang");
+        assertNotNull(failure.get(), "the abort must surface as an IOException");
+        assertTrue(
+                failure.get().getMessage().contains("interrupted"),
+                "the failure must name the interrupt: " + failure.get().getMessage());
+    }
+
+    @Test
+    @Timeout(20)
     void receiveIntoTreatsLoneBracketAtHeaderPositionAsGarbageAndPreservesTheNextByte()
             throws IOException {
         // One 0x5B data byte ahead of a (re-sent) block used to route the receive loop into the
@@ -1929,6 +2114,53 @@ class XModemTransferTest {
         @Override
         public void clearInputBuffer() {
             // Intentionally ignored in test.
+        }
+    }
+
+    /**
+     * Port manager that interrupts the sending thread as soon as the first data packet has been
+     * written - what {@code worker.cancel(true)} does to a live transfer.
+     */
+    private static final class InterruptingTestSerialPortManager extends SerialPortManager {
+        private final ByteArrayInputStream inputStream;
+        private final List<byte[]> writes = new CopyOnWriteArrayList<>();
+        final AtomicInteger dataPackets = new AtomicInteger();
+
+        private InterruptingTestSerialPortManager(byte[] input) {
+            this.inputStream = new ByteArrayInputStream(input);
+        }
+
+        List<byte[]> getWrites() {
+            return writes;
+        }
+
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+
+        @Override
+        public int available() {
+            return inputStream.available();
+        }
+
+        @Override
+        public int read() {
+            return inputStream.read();
+        }
+
+        @Override
+        public void write(int b) {
+            writes.add(new byte[] {(byte) b});
+        }
+
+        @Override
+        public void write(byte[] data) {
+            writes.add(data.clone());
+            if (data.length > 4) { // a data packet, not a control frame
+                dataPackets.incrementAndGet();
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

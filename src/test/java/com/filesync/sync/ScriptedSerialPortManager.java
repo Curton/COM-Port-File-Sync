@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A {@link SerialPortManager} that never touches real hardware: it serves scripted protocol frames
@@ -28,6 +29,7 @@ class ScriptedSerialPortManager extends SerialPortManager {
     private volatile String portName;
     private final ConcurrentLinkedQueue<Byte> inbox = new ConcurrentLinkedQueue<>();
     private final List<String> written = new CopyOnWriteArrayList<>();
+    private final AtomicInteger clearCalls = new AtomicInteger();
     private volatile boolean readLineThrows;
     private volatile boolean readLineTimesOut;
     private volatile boolean byteReadThrows;
@@ -186,7 +188,13 @@ class ScriptedSerialPortManager extends SerialPortManager {
 
     @Override
     public void clearInputBuffer() {
-        // No-op: no real input stream to drain.
+        clearCalls.incrementAndGet();
+        // No-op otherwise: no real input stream to drain.
+    }
+
+    /** Number of times the protocol stack purged the inbound buffer. */
+    int getClearCalls() {
+        return clearCalls.get();
     }
 
     /** Build a single-block XMODEM/CRC stream (SOH frame + EOT) carrying the given payload. */

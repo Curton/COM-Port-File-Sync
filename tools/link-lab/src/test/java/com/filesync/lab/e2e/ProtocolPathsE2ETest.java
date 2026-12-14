@@ -14,6 +14,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.List;
 import java.util.Random;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
@@ -216,6 +217,7 @@ class ProtocolPathsE2ETest {
         assertTrue(
                 app.isConnected() && peer.isConnected(),
                 "a cancelled transfer must not tear down the session");
+        assertCancelLookedLikeACancel(sender, receiver);
         awaitSyncIdle();
 
         // The aborted delivery was never confirmed, so the retry moves the whole file across a
@@ -224,6 +226,70 @@ class ProtocolPathsE2ETest {
         sender.sync();
         awaitFileContent(receiver.workspace(), "cancel-me.bin", payload);
         awaitSyncIdle();
+    }
+
+    /**
+     * The same cancel from the receiving end. There is no sender-side worker to interrupt here, so
+     * the notification is written while the peer's blocks are still arriving - the case the field
+     * log shows as a torn block stream ("too many errors") followed by a lost link that needed a
+     * manual reconnect.
+     */
+    @Test
+    @Timeout(240)
+    void aReceiverCancelEndsTheInboundTransferAndTheSessionSurvives() throws Exception {
+        RemotePeer sender = sender();
+        RemotePeer receiver = receiver();
+        byte[] payload = randomBytes(600_000);
+        writeFile(sender.workspace(), "receiver-cancel.bin", payload);
+        sender.sync();
+        long baseline = receiver.inboundStats().offeredBytes();
+        await(
+                "file payload crossing the wire",
+                () -> receiver.inboundStats().offeredBytes() >= baseline + 30_000,
+                AWAIT_MS);
+        receiver.cancelSync();
+
+        await(
+                "both sides idle after the receiver's cancel",
+                () -> !app.isSyncing() && !peer.isSyncing(),
+                AWAIT_MS);
+        await(
+                "both ports transfer-idle after the receiver's cancel",
+                () -> !app.manager().isTransferBusy() && !peer.manager().isTransferBusy(),
+                15_000);
+        assertTrue(
+                app.isConnected() && peer.isConnected(),
+                "a cancel from the receiving side must not tear down the session");
+        assertCancelLookedLikeACancel(sender, receiver);
+        awaitSyncIdle();
+
+        Files.deleteIfExists(new File(receiver.workspace(), "receiver-cancel.bin").toPath());
+        sender.sync();
+        awaitFileContent(receiver.workspace(), "receiver-cancel.bin", payload);
+        awaitSyncIdle();
+    }
+
+    /**
+     * Asserts a cancel stayed a cancel: nobody reports the torn transfer as a stream failure (which
+     * is what made the field link look dead: the receiver's stuck receive held the heartbeat check
+     * off and the peer declared the connection lost half a minute later).
+     */
+    private static void assertCancelLookedLikeACancel(RemotePeer sender, RemotePeer receiver) {
+        for (RemotePeer end : List.of(sender, receiver)) {
+            List<String> abortErrors =
+                    end.logLines().stream()
+                            .filter(
+                                    l ->
+                                            l.contains("Too many errors")
+                                                    || l.contains("no longer sending blocks"))
+                            .toList();
+            assertTrue(
+                    abortErrors.isEmpty(),
+                    "a user cancel must not surface as a stream failure, got: " + abortErrors);
+            assertTrue(
+                    end.logLines().stream().anyMatch(l -> l.toLowerCase().contains("cancel")),
+                    "each end must log the cancel it took part in, log was: " + end.logLines());
+        }
     }
 
     // ------------------------------------------------------------------------------ helpers

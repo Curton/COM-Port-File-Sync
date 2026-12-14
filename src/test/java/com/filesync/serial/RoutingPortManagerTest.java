@@ -12,8 +12,12 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /**
  * Routing between the real serial manager and plugin endpoints, plus the session epoch the whole
@@ -174,6 +178,55 @@ class RoutingPortManagerTest {
         assertEquals(0, routing.available());
     }
 
+    @Test
+    @Timeout(20)
+    void concurrentWritesAreSerializedIntoWholeCalls() throws Exception {
+        // The field log's cancel notification failed with "The write operation timed out before all
+        // data was written": the UI thread wrote the cancel into the middle of a block the transfer
+        // thread was writing, and jSerialComm's OutputStream keeps per-call state. Writes from two
+        // threads must therefore never be inside the delegate at the same time.
+        OverlapDetectingPortManager pluginPort = new OverlapDetectingPortManager("hidlink:A");
+        FakeLinkPlugin bridge =
+                new FakeLinkPlugin("hidlink").endpoint("hidlink:A").manager(pluginPort);
+        RoutingPortManager routing =
+                new RoutingPortManager(
+                        new RecordingPortManager("COM3"), new LinkPluginRegistry(List.of(bridge)));
+        assertTrue(routing.open("hidlink:A"));
+
+        CountDownLatch start = new CountDownLatch(1);
+        Runnable writer =
+                () -> {
+                    try {
+                        start.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    for (int i = 0; i < 50; i++) {
+                        try {
+                            routing.write(new byte[64]);
+                        } catch (IOException e) {
+                            throw new IllegalStateException(e);
+                        }
+                    }
+                };
+        Thread blockWriter = new Thread(writer, "block-writer");
+        Thread cancelWriter = new Thread(writer, "cancel-writer");
+        blockWriter.start();
+        cancelWriter.start();
+        start.countDown();
+        blockWriter.join(15_000);
+        cancelWriter.join(15_000);
+
+        assertFalse(blockWriter.isAlive(), "the block writer must not block");
+        assertFalse(cancelWriter.isAlive(), "the cancel writer must not block");
+        assertFalse(
+                pluginPort.sawOverlap.get(),
+                "two writers interleaved their bytes inside the port: the cancel can land in a"
+                        + " block, which is exactly the torn-stream field failure");
+        assertEquals(100, pluginPort.writes.size(), "every write must still reach the port");
+    }
+
     private static LinkPluginRegistry registryOf() {
         return LinkPluginRegistry.empty();
     }
@@ -267,6 +320,80 @@ class RoutingPortManagerTest {
         @Override
         public void setReadTimeout(int timeoutMs) {
             readTimeout = timeoutMs;
+        }
+    }
+
+    /** Detects re-entrant writes, which a real port's OutputStream cannot survive. */
+    private static final class OverlapDetectingPortManager extends SerialPortManager {
+
+        private final String name;
+        final List<byte[]> writes = new CopyOnWriteArrayList<>();
+        final AtomicBoolean sawOverlap = new AtomicBoolean();
+        private final AtomicBoolean insideWrite = new AtomicBoolean();
+        private volatile boolean open;
+
+        OverlapDetectingPortManager(String name) {
+            this.name = name;
+        }
+
+        @Override
+        public boolean open(String portName) {
+            open = true;
+            return true;
+        }
+
+        @Override
+        public boolean isOpen() {
+            return open;
+        }
+
+        @Override
+        public String getPortName() {
+            return name;
+        }
+
+        @Override
+        public int available() {
+            return 0;
+        }
+
+        @Override
+        public void write(int b) {
+            enterWrite();
+            try {
+                writes.add(new byte[] {(byte) b});
+            } finally {
+                exitWrite();
+            }
+        }
+
+        @Override
+        public void write(byte[] data) {
+            enterWrite();
+            try {
+                writes.add(data.clone());
+            } finally {
+                exitWrite();
+            }
+        }
+
+        @Override
+        public void clearInputBuffer() {}
+
+        private void enterWrite() {
+            if (!insideWrite.compareAndSet(false, true)) {
+                sawOverlap.set(true);
+            }
+            try {
+                // Widen the window so an unsynchronised writer reliably lands in the middle.
+                Thread.sleep(1);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        private void exitWrite() {
+            insideWrite.set(false);
         }
     }
 }

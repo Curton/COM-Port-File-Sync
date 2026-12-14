@@ -1261,6 +1261,119 @@ class FileSyncManagerTest {
         }
     }
 
+    @Test
+    void cancellingWhileThePeerIsStillStreamingDoesNotPurgeTheInboundStream() throws Exception {
+        // The receiving side has no sync worker to interrupt: its cancel is written from the
+        // executor while the listener thread is parked inside xmodem.receive(). Draining the input
+        // there tears the block the receive loop is midway through and desynchronizes the rest of
+        // the stream into a "too many errors" abort - the field failure that ended with a dead
+        // link. The terminal CAN the peer answers with is what stops the receive cleanly.
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(tempDir.toFile());
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        try {
+            fsm.startListening("TEST");
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+
+            // Announce a file and leave the transfer without data: the receive is parked mid-file.
+            serial.feedLine("[[SYNC:FILE_DATA:incoming.bin:500:false:0]]");
+            waitUntil(
+                    () -> serial.getWrittenLines().contains("[[SYNC:ACK]]"),
+                    Duration.ofSeconds(5));
+            waitUntil(fsm::isTransferBusy, Duration.ofSeconds(5));
+            int clearsBeforeCancel = serial.getClearCalls();
+
+            fsm.cancelSync();
+
+            waitUntil(
+                    () -> serial.getWrittenLines().contains("[[SYNC:CANCEL]]"),
+                    Duration.ofSeconds(5));
+            assertEquals(
+                    clearsBeforeCancel,
+                    serial.getClearCalls(),
+                    "a cancel must not purge the inbound stream its own receive is reading");
+            assertTrue(
+                    events.stream().noneMatch(e -> e instanceof SyncEvent.ErrorEvent),
+                    "cancelling a receive must not surface an ERROR: "
+                            + events.stream()
+                                    .filter(e -> e instanceof SyncEvent.ErrorEvent)
+                                    .toList());
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    @Test
+    void incomingCancelFrameAtTheReceiveBoundary_abortsTheTransferBenignly() throws Exception {
+        // The field shape: the sender's user cancels while blocks are in flight, and the only thing
+        // that reaches this side cleanly is the control-plane [[SYNC:CANCEL]] frame - the raw CAN
+        // bytes are indistinguishable from block data at the position they land. The receive used
+        // to ACK the frame as a block-boundary interleave and keep waiting, so the transfer gate
+        // stayed closed, heartbeats went unanswered, and the link was declared lost ~30 s later.
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(tempDir.toFile());
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        try {
+            fsm.startListening("TEST");
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+
+            // A FILE_DATA announcement puts the listener thread inside xmodem.receive().
+            serial.feedLine("[[SYNC:FILE_DATA:incoming.bin:500:false:0]]");
+            waitUntil(
+                    () -> serial.getWrittenLines().contains("[[SYNC:ACK]]"), Duration.ofSeconds(5));
+
+            // Only the framed cancel arrives: no raw CAN byte, which a sender that cancels at a
+            // block boundary may legitimately never manage to place where this side reads it.
+            serial.feedLine("[[SYNC:CANCEL]]");
+
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.LogEvent le
+                                                            && le.getMessage()
+                                                                    .contains(
+                                                                            "cancelled by sender")),
+                    Duration.ofSeconds(5));
+            assertTrue(
+                    events.stream().noneMatch(e -> e instanceof SyncEvent.ErrorEvent),
+                    "a framed cancel must not surface as an ERROR: "
+                            + events.stream()
+                                    .filter(e -> e instanceof SyncEvent.ErrorEvent)
+                                    .toList());
+
+            // The gate is released, so liveness checks and the next exchange work again...
+            assertFalse(
+                    fsm.isTransferBusy(),
+                    "the aborted receive must release the transfer gate immediately");
+            assertTrue(fsm.isConnectionAlive(), "the link must survive the cancel");
+
+            // ...and the listener answers heartbeats again instead of staying parked.
+            long heartbeatAcksBefore =
+                    serial.getWrittenLines().stream()
+                            .filter(l -> l.contains("HEARTBEAT_ACK"))
+                            .count();
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                            .filter(l -> l.contains("HEARTBEAT_ACK"))
+                                            .count()
+                                    > heartbeatAcksBefore,
+                    Duration.ofSeconds(5));
+            assertTrue(fsm.isConnectionAlive(), "the answered heartbeat must keep the link alive");
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
     /**
      * Regression: a bare "Read timeout" reaching the listen loop is not a dead link. It is what a
      * peer that stopped mid-frame looks like — e.g. an abandoned XMODEM payload still trickling in

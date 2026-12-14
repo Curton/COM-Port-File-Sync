@@ -146,6 +146,7 @@ public class SyncCoordinator {
      */
     private static class SyncSession {
         final AtomicBoolean cancelRequested = new AtomicBoolean(false);
+        final AtomicBoolean peerEngaged = new AtomicBoolean(false);
     }
 
     /**
@@ -377,6 +378,10 @@ public class SyncCoordinator {
     }
 
     public SyncPreviewPlan createSyncPreviewPlan() throws IOException {
+        return createSyncPreviewPlan(null);
+    }
+
+    private SyncPreviewPlan createSyncPreviewPlan(SyncSession session) throws IOException {
         eventBus.post(new SyncEvent.LogEvent("Generating local manifest..."));
 
         File syncFolder = syncFolderSupplier.get();
@@ -421,6 +426,12 @@ public class SyncCoordinator {
             // mid-preview.
             protocolExchangeGate.accept(true);
             try {
+                if (session != null) {
+                    exitSyncIfCancelled(session);
+                    session.peerEngaged.set(true);
+                } else if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Sync preview interrupted");
+                }
                 protocol.requestManifest(respectGitignore, fastMode);
 
                 SyncProtocol.Message manifestMessage =
@@ -868,6 +879,11 @@ public class SyncCoordinator {
         eventBus.post(new SyncEvent.SyncControlRefreshEvent());
     }
 
+    public boolean hasActiveSyncWorker() {
+        Future<?> worker = syncWorkerFuture;
+        return worker != null && !worker.isDone();
+    }
+
     /**
      * Interrupt the worker of the sync currently in progress (if any), so a blocking serial read
      * unwinds as an interrupt-driven IOException and performSync exits through its benign
@@ -894,6 +910,35 @@ public class SyncCoordinator {
         syncWorkerFuture = null;
         activeSignatureCache = null;
         receiverWriteFailures.clear();
+    }
+
+    private void notifyRemoteCancelledIfNeeded(SyncSession session) {
+        if (!connectionAliveSupplier.getAsBoolean()) {
+            return;
+        }
+        boolean alreadySent = protocol.consumeTransferCancelSentInRetry();
+        if (!session.peerEngaged.get() || alreadySent) {
+            return;
+        }
+        boolean wasInterrupted = Thread.interrupted();
+        try {
+            try {
+                protocol.sendTransferCancel();
+            } catch (IOException e) {
+                eventBus.post(
+                        new SyncEvent.LogEvent(
+                                "Failed to send cancel notification to remote: " + e.getMessage()));
+            }
+            try {
+                protocol.clearInputBuffer();
+            } catch (IOException ignored) {
+                // Best-effort hygiene; the frame resync also skips stale bytes.
+            }
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /**
@@ -1886,14 +1931,14 @@ public class SyncCoordinator {
      * {@code operationIndex} without {@code savedOpIndex}), so both must round-trip instead of
      * deriving one from the other.
      *
-     * @param finalBatch true for the end-of-sync flush: its failure log posts unconditionally
-     *     ("Final batch transfer failed; falling back to per-file"); false for the mid-loop flush,
-     *     whose failure log ("Batch transfer failed for N file(s); ...") is suppressed when a
-     *     cancel was requested, because the fallback loop stops on that same flag anyway
-     * @param rethrowTransferCancelled true to rethrow a peer-initiated {@link
-     *     TransferCancelledException} out of the fallback loop (mid-loop flush, so a peer that
-     *     cancelled is never sent the remaining files); false to fall through to the cancel check
-     *     like any other per-file failure (final flush)
+     * <p>A cancelled session stops the fallback at the next file boundary instead of pushing the
+     * remaining files (and a peer cancel is rethrown as {@link TransferCancelledException}, because
+     * a receiver that refused a batch will refuse each file of it too). Both checks run through
+     * {@link #exitSyncIfCancelled(SyncSession)}, so the cancel is reported once, by the unwind.
+     *
+     * @param finalBatch true for the end-of-sync flush, whose failure log posts unconditionally
+     *     ("Final batch transfer failed; falling back to per-file"); false for the mid-loop flush
+     *     ("Batch transfer failed for N file(s); falling back to per-file")
      */
     private int[] flushBatch(
             List<Object[]> batch,
@@ -1903,9 +1948,9 @@ public class SyncCoordinator {
             int batchByteTarget,
             File syncFolder,
             SyncSession session,
-            boolean finalBatch,
-            boolean rethrowTransferCancelled)
+            boolean finalBatch)
             throws IOException {
+        exitSyncIfCancelled(session);
         // Each batch gets its own callback capturing the correct starting index.
         // savedOpIndex tracks the highest operation index already confirmed
         // (by batch callback or fallback per-file progress), so the next batch
@@ -1939,28 +1984,24 @@ public class SyncCoordinator {
                     new SyncEvent.LogEvent(
                             "Batch of " + inBatch + " files sent in " + batchMs + "ms"));
         } else {
+            exitSyncIfCancelled(session);
+            if (protocol.wasLastTransferPeerCancelled()) {
+                throw new TransferCancelledException("Batch transfer cancelled by receiver");
+            }
             if (finalBatch) {
                 eventBus.post(
                         new SyncEvent.ErrorEvent(
                                 "Final batch transfer failed; falling back to per-file"));
             } else {
-                // A cancel-driven batch failure is expected, not an error; the
-                // fallback loop below stops on the same flag.
-                if (!session.cancelRequested.get()) {
-                    eventBus.post(
-                            new SyncEvent.ErrorEvent(
-                                    "Batch transfer failed for "
-                                            + inBatch
-                                            + " file(s); falling back to per-file"));
-                }
+                eventBus.post(
+                        new SyncEvent.ErrorEvent(
+                                "Batch transfer failed for "
+                                        + inBatch
+                                        + " file(s); falling back to per-file"));
             }
             boolean anyFileFailed = false;
             for (int i = 0; i < batch.size(); i++) {
-                if (session.cancelRequested.get()) {
-                    eventBus.post(
-                            new SyncEvent.LogEvent("Sync cancelled - stopping fallback transfers"));
-                    break;
-                }
+                exitSyncIfCancelled(session);
                 String rp = (String) batch.get(i)[1];
                 String rpMd5 = batch.get(i).length > 2 ? (String) batch.get(i)[2] : null;
                 savedOpIndex++;
@@ -1970,14 +2011,12 @@ public class SyncCoordinator {
                 try {
                     sentOk = protocol.sendFile(syncFolder, rp, rpMd5);
                 } catch (IOException | IllegalStateException e) {
-                    if (rethrowTransferCancelled && e instanceof TransferCancelledException) {
+                    if (e instanceof TransferCancelledException) {
                         // The peer cancelled the session; do not send the remaining
                         // fallback files.
                         throw (TransferCancelledException) e;
                     }
-                    if (session.cancelRequested.get()) {
-                        break;
-                    }
+                    exitSyncIfCancelled(session);
                     anyFileFailed = true;
                     eventBus.post(
                             new SyncEvent.ErrorEvent(
@@ -2006,6 +2045,7 @@ public class SyncCoordinator {
                 eventBus.post(new SyncEvent.FileProgressEvent(savedOpIndex, totalOperations, rp));
             }
             if (anyFileFailed) {
+                exitSyncIfCancelled(session);
                 protocol.sendTransferCancel();
                 throw new IOException(
                         "Failed to transfer " + inBatch + " file(s) after fallback attempts");
@@ -2021,7 +2061,8 @@ public class SyncCoordinator {
             // the two machines' clocks (they may differ) before merging their timestamps.
             eventBus.post(new SyncEvent.LogEvent(TimeSyncMarker.markerMessage()));
             SyncPreviewPlan syncPlan =
-                    providedPlan != null ? providedPlan : createSyncPreviewPlan();
+                    providedPlan != null ? providedPlan : createSyncPreviewPlan(session);
+            exitSyncIfCancelled(session);
             File syncFolder = syncFolderSupplier.get();
 
             // Apply conflict resolutions to local files first (e.g. KEEP_REMOTE + BOTH)
@@ -2035,6 +2076,7 @@ public class SyncCoordinator {
             // conflict on the next sync.
             Map<String, SyncStateStore.Confirmed> adopted = collectAdoptedResolutions(syncPlan);
             if (!adopted.isEmpty()) {
+                session.peerEngaged.set(true);
                 try {
                     protocol.sendConflictAdopted(adopted);
                 } catch (IOException e) {
@@ -2059,6 +2101,7 @@ public class SyncCoordinator {
                 return;
             }
 
+            session.peerEngaged.set(true);
             logSyncSummary(syncPlan);
 
             int operationIndex = 0;
@@ -2104,6 +2147,7 @@ public class SyncCoordinator {
 
             // Send conflicted/merged files individually (each may have unique merged content)
             for (FileChangeDetector.FileInfo fileInfo : conflictFiles) {
+                exitSyncIfCancelled(session);
                 operationIndex++;
                 String filePath = fileInfo.getPath();
                 long fileSendStart = System.currentTimeMillis();
@@ -2171,6 +2215,7 @@ public class SyncCoordinator {
             // and sent immediately, so at most one tail is in memory at any moment.
             Iterator<FileChangeDetector.FileInfo> candidateIt = deltaCandidates.iterator();
             while (candidateIt.hasNext()) {
+                exitSyncIfCancelled(session);
                 FileChangeDetector.FileInfo fi = candidateIt.next();
                 AppendCandidate append =
                         detectAppendCandidate(fi, syncPlan, syncFolder, signatureCache);
@@ -2425,6 +2470,7 @@ public class SyncCoordinator {
                 long batchBytes = 0; // running wire-size estimate; each entry is sampled once
 
                 for (FileChangeDetector.FileInfo fileInfo : batchFiles) {
+                    exitSyncIfCancelled(session);
                     File file = new File(syncFolder, fileInfo.getPath());
 
                     // A large file must not ride the batch envelope: the receiver's batch decode
@@ -2502,8 +2548,7 @@ public class SyncCoordinator {
                                         BATCH_BYTE_TARGET,
                                         syncFolder,
                                         session,
-                                        false,
-                                        true);
+                                        false);
                         savedOpIndex = idx[0];
                         operationIndex = idx[1];
                         batch.clear();
@@ -2514,6 +2559,7 @@ public class SyncCoordinator {
 
                 // Flush remaining small files as one final batch
                 if (!batch.isEmpty()) {
+                    exitSyncIfCancelled(session);
                     int[] idx =
                             flushBatch(
                                     batch,
@@ -2523,8 +2569,7 @@ public class SyncCoordinator {
                                     BATCH_BYTE_TARGET,
                                     syncFolder,
                                     session,
-                                    true,
-                                    false);
+                                    true);
                     savedOpIndex = idx[0];
                     operationIndex = idx[1];
                     batch.clear();
@@ -2597,6 +2642,7 @@ public class SyncCoordinator {
             }
 
             for (String dirPath : syncPlan.getEmptyDirectoriesToCreate()) {
+                exitSyncIfCancelled(session);
                 operationIndex++;
                 eventBus.post(
                         new SyncEvent.LogEvent(
@@ -2616,6 +2662,7 @@ public class SyncCoordinator {
             exitSyncIfCancelled(session);
 
             for (String pathToDelete : syncPlan.getFilesToDelete()) {
+                exitSyncIfCancelled(session);
                 operationIndex++;
                 eventBus.post(
                         new SyncEvent.LogEvent(
@@ -2635,6 +2682,7 @@ public class SyncCoordinator {
             exitSyncIfCancelled(session);
 
             for (String dirToDelete : syncPlan.getEmptyDirectoriesToDelete()) {
+                exitSyncIfCancelled(session);
                 operationIndex++;
                 eventBus.post(
                         new SyncEvent.LogEvent(
@@ -2662,6 +2710,7 @@ public class SyncCoordinator {
             // KEEP_REMOTE resolution could overwrite the sender's only copy. Keep the pre-session
             // base instead — genuinely failed paths then retransfer silently against the old base.
             Set<String> writeFailures = protocol.waitForWriteFailures();
+            exitSyncIfCancelled(session);
             if (writeFailures == null) {
                 eventBus.post(
                         new SyncEvent.LogEvent(
@@ -2683,16 +2732,27 @@ public class SyncCoordinator {
             eventBus.post(new SyncEvent.TransferCompleteEvent());
             eventBus.post(new SyncEvent.SyncCompleteEvent());
         } catch (SyncCancelledException e) {
-            // Cancellation was already posted by exitSyncIfCancelled(session); only cleanup needed
-            // here.
+            // Cancellation was already posted by exitSyncIfCancelled(session); ensure the peer
+            // receives a cancel notification if the abort happened outside runHandshakeRetry.
+            notifyRemoteCancelledIfNeeded(session);
         } catch (TransferCancelledException e) {
             // The peer aborted the session (its user clicked cancel). A peer cancel applies to
             // the whole sync, so stop here instead of pushing the remaining files it refused.
-            // When the link is already down (local teardown), this late "cancelled by remote"
-            // notice would only confuse the next session's log; the worker still exits through
-            // its finally.
+            // When our own cancel raced the peer's CAN, the local intent decides the wording:
+            // reporting "cancelled by remote" for a cancel the user just triggered reads as a
+            // link problem that never happened.
+            boolean localCancel = session.cancelRequested.get();
+            if (localCancel) {
+                // The peer may still be parked in a receive if our cancel frame lost the race;
+                // a peer-initiated cancel needs no echo.
+                notifyRemoteCancelledIfNeeded(session);
+            }
+            // When the link is already down (local teardown), this late "cancelled" notice would
+            // only confuse the next session's log; the worker still exits through its finally.
             if (connectionAliveSupplier.getAsBoolean()) {
-                eventBus.post(new SyncEvent.LogEvent("Sync cancelled by remote"));
+                eventBus.post(
+                        new SyncEvent.LogEvent(
+                                localCancel ? "Sync cancelled" : "Sync cancelled by remote"));
                 eventBus.post(new SyncEvent.SyncCancelledEvent());
             }
         } catch (IOException e) {
@@ -2701,6 +2761,7 @@ public class SyncCoordinator {
                 // cancellation, not as a failed sync. The link teardown itself may have
                 // cancelled this session (interruptOngoingSync unwinds the blocked read the
                 // same way), so only report when the link is still alive.
+                notifyRemoteCancelledIfNeeded(session);
                 if (connectionAliveSupplier.getAsBoolean()) {
                     eventBus.post(new SyncEvent.LogEvent("Sync cancelled"));
                     eventBus.post(new SyncEvent.SyncCancelledEvent());

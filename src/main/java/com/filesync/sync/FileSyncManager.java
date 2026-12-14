@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -529,8 +530,32 @@ public class FileSyncManager {
     public void cancelSync() {
         syncCoordinator.cancelOngoingSync();
         syncCancelInProgress.set(true);
-        // Notify the remote receiver so it aborts its blocking xmodem.receive() through the CAN
-        // signal. Without this, the receiver's connection-loss detection stays suppressed while
+        try {
+            // Interrupt the active sync worker first so it stops writing blocks at once and
+            // unwinds cleanly — avoiding concurrent serial writes and mid-packet CANs. When a
+            // sender worker is active, its own unwind (runHandshakeRetry / performSync) delivers
+            // the cancel signal and clears stale input once the port is quiet.
+            syncCoordinator.interruptOngoingSync();
+            if (!syncCoordinator.hasActiveSyncWorker()) {
+                ScheduledExecutorService exec = executor;
+                if (exec != null && !exec.isShutdown()) {
+                    try {
+                        exec.submit(this::sendCancelNotificationAndClear);
+                    } catch (RejectedExecutionException ignored) {
+                        // Teardown already shut down the executor.
+                    }
+                } else {
+                    sendCancelNotificationAndClear();
+                }
+            }
+        } finally {
+            syncCancelInProgress.set(false);
+        }
+    }
+
+    private void sendCancelNotificationAndClear() {
+        // Notify the remote peer so it aborts any blocking xmodem.receive() through the CAN
+        // signal. Without this, the peer's connection-loss detection stays suppressed while
         // transferBusy is true, so it could only recover via a slow XMODEM timeout.
         if (serialPort.isOpen()) {
             try {
@@ -541,18 +566,21 @@ public class FileSyncManager {
                                 "Failed to send cancel notification to remote: " + e.getMessage()));
             }
         }
-        // A cancel keeps the pre-cancel session state (link, listener, heartbeat, negotiated
-        // role); only the sync worker is stopped. Interrupting it unwinds any blocking serial
-        // read as an interrupt-driven IOException, which performSync surfaces as a cancellation.
-        syncCoordinator.interruptOngoingSync();
         // Drop stale transfer bytes so the listener does not misread them; live frames that
         // arrive later are unaffected (framing resync + periodic heartbeats).
+        if (protocol.isXmodemInProgress()) {
+            // This end is the receiver and its receive loop is still reading the peer's blocks:
+            // purging the input here would tear the block it is midway through and desynchronize
+            // the rest of the stream into a "too many errors" abort - the exact failure the cancel
+            // is meant to avoid. The cancel above makes the peer stop and answer with its own CAN,
+            // and the receive's exit path clears the stale bytes once it has stopped reading.
+            return;
+        }
         try {
             protocol.clearInputBuffer();
         } catch (IOException ignored) {
             // Best-effort hygiene; the frame resync also skips stale bytes.
         }
-        syncCancelInProgress.set(false);
     }
 
     private static final int FOLDER_CONTEXT_TIMEOUT_MS = 5000;

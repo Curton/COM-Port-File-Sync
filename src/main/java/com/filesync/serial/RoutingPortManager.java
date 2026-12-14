@@ -22,6 +22,7 @@ public class RoutingPortManager extends SerialPortManager {
 
     private final SerialPortManager systemPort;
     private final LinkPluginRegistry registry;
+    private final Object writeLock = new Object();
 
     /** The manager currently owning the session; null while closed. */
     private volatile SerialPortManager active;
@@ -108,12 +109,16 @@ public class RoutingPortManager extends SerialPortManager {
 
     @Override
     public void write(int b) throws IOException {
-        requireActive().write(b);
+        synchronized (writeLock) {
+            requireActive().write(b);
+        }
     }
 
     @Override
     public void write(byte[] data) throws IOException {
-        requireActive().write(data);
+        synchronized (writeLock) {
+            requireActive().write(data);
+        }
     }
 
     @Override

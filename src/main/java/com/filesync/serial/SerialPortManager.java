@@ -26,6 +26,10 @@ public class SerialPortManager {
     private volatile SerialPort serialPort;
     private volatile InputStream inputStream;
     private volatile OutputStream outputStream;
+    // Serializes concurrent write() calls (e.g. XMODEM blocks vs control-plane cancel/heartbeat)
+    // so jSerialComm's non-thread-safe OutputStream never interleaves bytes or corrupts its
+    // single-byte buffer. Kept separate from close() so port teardown can unblock a stuck write.
+    private final Object writeLock = new Object();
     private int baudRate;
     private int dataBits;
     private int stopBits;
@@ -180,16 +184,20 @@ public class SerialPortManager {
 
     /** Write data to the serial port */
     public void write(byte[] data) throws IOException {
-        OutputStream out = requireOutputStream();
-        out.write(data);
-        out.flush();
+        synchronized (writeLock) {
+            OutputStream out = requireOutputStream();
+            out.write(data);
+            out.flush();
+        }
     }
 
     /** Write a single byte to the serial port */
     public void write(int b) throws IOException {
-        OutputStream out = requireOutputStream();
-        out.write(b);
-        out.flush();
+        synchronized (writeLock) {
+            OutputStream out = requireOutputStream();
+            out.write(b);
+            out.flush();
+        }
     }
 
     /** Read data from the serial port */

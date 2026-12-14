@@ -83,6 +83,7 @@ public class SyncProtocol {
     // serial read — not during local CPU/disk work such as manifest generation
     // — so the listener loop can keep ACKing the peer's heartbeats.
     private final AtomicBoolean awaitingCommand = new AtomicBoolean(false);
+    private final AtomicBoolean transferCancelSentInRetry = new AtomicBoolean(false);
 
     // Async messages (e.g. SHARED_TEXT, DIRECTION_CHANGE) that arrived while a synchronous
     // command wait was reading the stream. They are
@@ -217,7 +218,7 @@ public class SyncProtocol {
         this.timeoutMs = DEFAULT_TIMEOUT_MS;
         this.xmodem.setBlockBoundaryHook(this::flushPendingSharedTextBetweenBlocks);
         this.xmodem.setReceiveBoundaryHook(this::flushPendingSharedTextAtReceiveBoundary);
-        this.xmodem.setInterleavedFrameHandler(this::dispatchInterleavedFrameLine);
+        this.xmodem.setInterleavedFrameClassifier(this::classifyAndDispatchInterleavedFrame);
     }
 
     public void setProgressListener(XModemTransfer.TransferProgressListener listener) {
@@ -411,6 +412,9 @@ public class SyncProtocol {
         long deadline = System.currentTimeMillis() + readTimeoutMs;
         long xmodemWaitStartedAt = -1;
         while (true) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IOException("Read interrupted");
+            }
             if (mustYieldWire()) {
                 if (mustYieldCommandLine()) {
                     // A synchronous exchange claimed the line while the session had the wire:
@@ -727,12 +731,10 @@ public class SyncProtocol {
         waitForCommand(CMD_ACK);
 
         // Send manifest data via XMODEM
-        beginXmodemSession();
-        try {
-            xmodem.send(compressed);
-        } finally {
-            endXmodemSession();
-        }
+        sendXmodemPayload(
+                compressed,
+                "Manifest transfer cancelled by sender",
+                "Failed to send manifest data");
     }
 
     /** Receive manifest data */
@@ -888,6 +890,14 @@ public class SyncProtocol {
     }
 
     /**
+     * Returns and clears whether the most recent failed {@link #runHandshakeRetry} already sent a
+     * transfer-cancel notification to the peer, so higher layers do not emit a duplicate cancel.
+     */
+    public boolean consumeTransferCancelSentInRetry() {
+        return transferCancelSentInRetry.getAndSet(false);
+    }
+
+    /**
      * Run the shared handshake-retry loop once: announce and wait ACK, then send the payload.
      * Returns {@code null} when a payload transfer completed; otherwise the failure summary for the
      * caller's terminal handling. Also used directly by {@link #sendBatch}, whose exhaustion is
@@ -895,10 +905,20 @@ public class SyncProtocol {
      */
     private HandshakeFailure runHandshakeRetry(TransferAnnouncement announcement, byte[] payload)
             throws IOException {
+        transferCancelSentInRetry.set(false);
+        // A cancel left over from an earlier transfer must not make this failure look like one
+        // the peer asked for; only the XMODEM phase of this attempt may set it again.
+        clearLastTransferCancel();
         int attemptsUsed = 0;
         IOException lastFailure = null;
         for (int attempt = 1; attempt <= SEND_HANDSHAKE_ATTEMPTS; attempt++) {
             attemptsUsed = attempt;
+            if (Thread.currentThread().isInterrupted()) {
+                // A user cancel landed before the attempt started: report the interruption, not
+                // "0 attempt(s)" with whatever detail the previous transfer left behind.
+                lastFailure = new IOException("Transfer interrupted");
+                break;
+            }
             boolean xmodemPhase = false;
             try {
                 announcement.announce();
@@ -926,14 +946,23 @@ public class SyncProtocol {
             if (xmodemPhase) {
                 // XMODEM-phase failure: the receiver may still be blocked in xmodem.receive(),
                 // so a re-sent command would be swallowed as XMODEM data. Cancel the peer's
-                // receive and stop instead of retrying.
+                // receive and stop instead of retrying. Clear any interrupt flag around the
+                // best-effort cancel write so interruptible link transports still deliver it.
+                boolean wasInterrupted = Thread.interrupted();
                 try {
-                    sendTransferCancel();
-                } catch (IOException ignored) {
-                }
-                try {
-                    clearInputBuffer();
-                } catch (IOException ignored) {
+                    try {
+                        sendTransferCancel();
+                        transferCancelSentInRetry.set(true);
+                    } catch (IOException ignored) {
+                    }
+                    try {
+                        clearInputBuffer();
+                    } catch (IOException ignored) {
+                    }
+                } finally {
+                    if (wasInterrupted) {
+                        Thread.currentThread().interrupt();
+                    }
                 }
                 break;
             }
@@ -941,6 +970,9 @@ public class SyncProtocol {
             // Command/ACK-phase failure: retry only after ejecting a possibly-stuck receiver
             // from xmodem.receive() (its ACK may have been lost after it accepted the command).
             resyncForCommandRetry();
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
             if (attempt < SEND_HANDSHAKE_ATTEMPTS) {
                 try {
                     Thread.sleep(SEND_HANDSHAKE_RETRY_PAUSE_MS);
@@ -1525,6 +1557,21 @@ public class SyncProtocol {
         notifyPeerOfSendFailure(
                 "Batch transfer failed after " + failure.attemptsUsed() + " attempt(s)");
         return false;
+    }
+
+    /** Whether the last XMODEM transfer failed because the peer signalled a CAN cancel. */
+    public boolean wasLastTransferPeerCancelled() {
+        return xmodem.wasCancelSignalled();
+    }
+
+    /**
+     * Clears the peer-cancel flag tracked by the XMODEM layer. {@link XModemTransfer#send} resets
+     * it itself before a transfer; callers that can fail while the command/ACK handshake is still
+     * in progress clear it here, so a cancel left over from an earlier transfer is never reported
+     * against a failure that never reached the wire.
+     */
+    public void clearLastTransferCancel() {
+        xmodem.clearCancelSignalled();
     }
 
     /**
@@ -2444,8 +2491,13 @@ public class SyncProtocol {
      * and does not timeout.
      */
     public void sendTransferCancel() throws IOException {
-        xmodem.sendCancelSignal();
-        sendCancelCommand();
+        lockWire();
+        try {
+            xmodem.sendCancelSignal();
+            sendCancelCommand();
+        } finally {
+            unlockWire();
+        }
     }
 
     /**
@@ -2459,15 +2511,22 @@ public class SyncProtocol {
      * Also drains our own input so a torn frame does not poison the next read.
      */
     private void resyncForCommandRetry() {
+        boolean wasInterrupted = Thread.interrupted();
         try {
-            xmodem.sendCancelSignal();
-        } catch (IOException ignored) {
-            // The link is broken anyway; the retry (or its failure) surfaces it.
-        }
-        try {
-            clearInputBuffer();
-        } catch (IOException ignored) {
-            // Stale bytes are also skipped by the frame resync on the next read.
+            try {
+                xmodem.sendCancelSignal();
+            } catch (IOException ignored) {
+                // The link is broken anyway; the retry (or its failure) surfaces it.
+            }
+            try {
+                clearInputBuffer();
+            } catch (IOException ignored) {
+                // Stale bytes are also skipped by the frame resync on the next read.
+            }
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -2815,20 +2874,32 @@ public class SyncProtocol {
     }
 
     /**
-     * Adapt a raw interleaved line to the framed-message handler; unparseable lines are ignored.
+     * Classify a raw interleaved line seen at an XMODEM block/response boundary and dispatch the
+     * one kind that is meaningful there: inline shared text.
      *
-     * <p>Handler failures are contained by the XMODEM receive loop, which still ACKs the frame so
-     * the sender does not retry it and the file session completes: a bad interleaved frame must
-     * only ever cost the frame itself.
+     * <p>Handler failures are contained by the XMODEM loop, which still ACKs the frame so the
+     * sender does not retry it and the file session completes. A {@link #CMD_CANCEL} frame aborts
+     * the XMODEM session immediately as a peer cancel, while idle-only control frames (e.g. {@link
+     * #CMD_HEARTBEAT}) are flagged {@link XModemTransfer.InterleavedFrameOutcome#UNEXPECTED} so
+     * they neither get ACKed as block interleaves nor keep a stalled receive alive indefinitely.
      */
-    private void dispatchInterleavedFrameLine(String line) {
-        if (interleavedFrameHandler == null) {
-            return;
-        }
+    private XModemTransfer.InterleavedFrameOutcome classifyAndDispatchInterleavedFrame(
+            String line) {
         Message message = parseMessage(line);
-        if (message != null) {
-            interleavedFrameHandler.accept(message);
+        if (message == null) {
+            return XModemTransfer.InterleavedFrameOutcome.UNEXPECTED;
         }
+        String command = message.getCommand();
+        if (CMD_CANCEL.equals(command)) {
+            return XModemTransfer.InterleavedFrameOutcome.CANCEL;
+        }
+        if (CMD_SHARED_TEXT.equals(command)) {
+            if (interleavedFrameHandler != null) {
+                interleavedFrameHandler.accept(message);
+            }
+            return XModemTransfer.InterleavedFrameOutcome.HANDLED;
+        }
+        return XModemTransfer.InterleavedFrameOutcome.UNEXPECTED;
     }
 
     /**
@@ -2892,6 +2963,9 @@ public class SyncProtocol {
         try {
             long startTime = System.currentTimeMillis();
             while (System.currentTimeMillis() - startTime < timeoutMs) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Read interrupted");
+                }
                 Message msg = receiveCommand();
                 if (msg == null) {
                     continue;
@@ -2928,6 +3002,9 @@ public class SyncProtocol {
             long startTime = System.currentTimeMillis();
             long lastActivity = startTime;
             while (true) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Read interrupted");
+                }
                 long now = System.currentTimeMillis();
                 long totalElapsed = now - startTime;
                 if (totalElapsed >= timeoutMs) {
@@ -3128,6 +3205,7 @@ public class SyncProtocol {
         }
         awaitingCommand.set(false);
         interleaveSuppressed.set(false);
+        transferCancelSentInRetry.set(false);
         stashedMessages.clear();
     }
 
