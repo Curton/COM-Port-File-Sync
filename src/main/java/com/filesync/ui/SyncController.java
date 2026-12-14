@@ -307,7 +307,8 @@ public class SyncController implements SyncPreviewRenderer.ConflictResolver {
     /**
      * Warning shown when a direct Start Sync would destroy receiver-side data the plain flow never
      * mentions: the receiver's version of conflicted files (an unresolved conflict defaults to
-     * "local wins") and strict-mode deletions. Returns true when the user confirmed.
+     * "local wins") and deletions of paths the sender no longer has (mirror mode, or .gitignore
+     * mode for managed files). Returns true when the user confirmed.
      */
     private boolean confirmDestructiveSync(SyncPreviewPlan plan) {
         List<ConflictInfo> conflicts = plan.getConflicts();
@@ -327,7 +328,7 @@ public class SyncController implements SyncPreviewRenderer.ConflictResolver {
             msg.append("  - delete ")
                     .append(deletions.size())
                     .append(deletions.size() == 1 ? " file/directory\n" : " files/directories\n")
-                    .append("    on the receiver (strict mode)\n");
+                    .append("    on the receiver (not present on the sender)\n");
         }
         msg.append('\n');
         if (!conflicts.isEmpty()) {

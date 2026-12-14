@@ -278,6 +278,51 @@ class SyncFeaturePathsTest {
     }
 
     /**
+     * Under the .gitignore filter the manifest is the set of files this side manages, so a managed
+     * file that is gone locally is an unambiguous deletion: the receiver follows it even though
+     * mirror mode is off. Paths the sender's rules ignore keep their copy - including a
+     * receiver-only file the sender never transferred.
+     */
+    @Test
+    @Timeout(180)
+    void gitignoreModeDeletesLocallyDeletedManagedFiles() throws Exception {
+        RemotePeer sender = sender();
+        RemotePeer receiver = receiver();
+        sender.manager().setRespectGitignoreMode(true);
+        assertFalse(sender.manager().isStrictSyncMode(), "this test covers plain sync");
+
+        byte[] tracked = "tracked content".getBytes(StandardCharsets.UTF_8);
+        writeFile(sender.workspace(), ".gitignore", "*.log\n".getBytes(StandardCharsets.UTF_8));
+        writeFile(sender.workspace(), "tracked.txt", tracked);
+        writeFile(sender.workspace(), "noise.log", "local noise".getBytes(StandardCharsets.UTF_8));
+
+        SyncPreviewPlan first = sender.sync();
+        assertEquals(Set.of("tracked.txt"), pathsOf(first.getFilesToTransfer()));
+        assertTrue(first.getFilesToDelete().isEmpty(), "nothing has been deleted yet");
+        awaitFileContent(receiver.workspace(), "tracked.txt", tracked);
+        awaitSyncIdle();
+        assertFalse(receiver.workspaceHas("noise.log"), "*.log is ignored by the sender");
+
+        // The receiver's own copy of an ignored path only exists there; the deletion pass must not
+        // treat the sender's silence about it as an instruction.
+        byte[] receiverNoise = "receiver noise".getBytes(StandardCharsets.UTF_8);
+        writeFile(receiver.workspace(), "noise.log", receiverNoise);
+
+        assertTrue(new File(sender.workspace(), "tracked.txt").delete());
+        SyncPreviewPlan second = sender.sync();
+        assertTrue(
+                second.getFilesToTransfer().isEmpty(),
+                "deleting a file must not retransfer anything: " + second.getFilesToTransfer());
+        assertEquals(List.of("tracked.txt"), second.getFilesToDelete());
+        await(
+                "receiver deleted the managed file",
+                () -> absent(receiver.workspace(), "tracked.txt"),
+                AWAIT_MS);
+        awaitSyncIdle();
+        awaitFileContent(receiver.workspace(), "noise.log", receiverNoise);
+    }
+
+    /**
      * The conflict content path the UI's merge flow runs, headless: the preview's conflicts are
      * enriched with the remote bytes fetched over the production fetch exchange, the diff is
      * computed on both sides' texts, and a conflict whose differences are pure whitespace is

@@ -76,7 +76,8 @@ public class MainFrameComponents {
 
         respectGitignoreCheckBox = new JCheckBox(".gitignore");
         respectGitignoreCheckBox.setToolTipText(
-                "When enabled, files matching .gitignore patterns will be excluded from sync");
+                "When enabled, files matching .gitignore patterns will be excluded from sync, and"
+                        + " files deleted locally are deleted on the remote (ignored paths stay)");
         respectGitignoreCheckBox.setMargin(new Insets(2, 4, 2, 4));
 
         strictSyncCheckBox = new JCheckBox("Mirror Mode");

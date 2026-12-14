@@ -1321,6 +1321,81 @@ class SyncCoordinatorTest {
     }
 
     @Test
+    void createSyncPreviewPlan_gitignoreModeDeletesManagedFilesTheSenderNoLongerHas()
+            throws IOException {
+        // The .gitignore filter makes the local manifest the set of files this side manages, so a
+        // receiver path missing from it is a real local deletion - unless the rules ignore it,
+        // which is the only other reason it could be absent.
+        SyncCoordinator coordinator =
+                createCoordinator(
+                        () -> true, () -> true, () -> true, () -> false, () -> true, () -> false);
+        Files.writeString(tempDir.resolve(".gitignore"), "*.log\n/build/\n");
+        Files.writeString(tempDir.resolve("kept.txt"), "kept");
+
+        FileChangeDetector.FileManifest remoteManifest =
+                FileChangeDetector.generateManifest(syncFolder, true, false);
+        remoteManifest.getFiles().put("gone.txt", info("gone.txt"));
+        remoteManifest.getFiles().put("debug.log", info("debug.log"));
+        remoteManifest.getFiles().put("build/out.bin", info("build/out.bin"));
+        stubManifestExchangeForPreview(remoteManifest);
+
+        SyncPreviewPlan plan = coordinator.createSyncPreviewPlan();
+
+        assertEquals(
+                List.of("gone.txt"),
+                plan.getFilesToDelete(),
+                "only the managed file disappears from both sides; ignored paths keep their copy");
+        assertFalse(plan.isStrictSyncMode(), "this is a plain sync, not mirror mode");
+        assertTrue(
+                plan.getEmptyDirectoriesToDelete().isEmpty(),
+                "empty directories stay mirror-mode-only");
+    }
+
+    @Test
+    void createSyncPreviewPlan_gitignoreModeKeepsFilesyncIgnoredPaths() throws IOException {
+        SyncCoordinator coordinator =
+                createCoordinator(
+                        () -> true, () -> true, () -> true, () -> false, () -> true, () -> false);
+        Files.writeString(tempDir.resolve(".filesyncignore"), "/keep-me.txt\n");
+        Files.writeString(tempDir.resolve("kept.txt"), "kept");
+
+        FileChangeDetector.FileManifest remoteManifest =
+                FileChangeDetector.generateManifest(syncFolder, true, false);
+        remoteManifest.getFiles().put("keep-me.txt", info("keep-me.txt"));
+        remoteManifest.getFiles().put("gone.txt", info("gone.txt"));
+        stubManifestExchangeForPreview(remoteManifest);
+
+        SyncPreviewPlan plan = coordinator.createSyncPreviewPlan();
+
+        assertEquals(
+                List.of("gone.txt"),
+                plan.getFilesToDelete(),
+                ".filesyncignore owns keep-me.txt: its absence here is not a deletion");
+    }
+
+    @Test
+    void createSyncPreviewPlan_plainModeStillDeletesNothing() throws IOException {
+        // Without the .gitignore filter a path missing locally says nothing about intent (the
+        // receiver may simply hold files this side never had), so plain mode stays additive.
+        SyncCoordinator coordinator =
+                createCoordinator(
+                        () -> true, () -> true, () -> true, () -> false, () -> false, () -> false);
+        Files.writeString(tempDir.resolve("kept.txt"), "kept");
+
+        FileChangeDetector.FileManifest remoteManifest =
+                FileChangeDetector.generateManifest(syncFolder, false, false);
+        remoteManifest.getFiles().put("gone.txt", info("gone.txt"));
+        remoteManifest.getFiles().put("debug.log", info("debug.log"));
+        stubManifestExchangeForPreview(remoteManifest);
+
+        SyncPreviewPlan plan = coordinator.createSyncPreviewPlan();
+
+        assertTrue(
+                plan.getFilesToDelete().isEmpty(),
+                "plain mode must not plan deletions: " + plan.getFilesToDelete());
+    }
+
+    @Test
     void performSync_readTimeout_reportsCommunicationFailureImmediately() throws IOException {
         // A read timeout mid-transfer means the peer stopped responding (link already torn down
         // on its side). The coordinator must report it as a link failure right away so recovery
@@ -1508,12 +1583,23 @@ class SyncCoordinatorTest {
      * mirrors the sync folder's current contents.
      */
     private void stubManifestExchangeForPreview() throws IOException {
+        stubManifestExchangeForPreview(
+                FileChangeDetector.generateManifest(syncFolder, false, true));
+    }
+
+    /** Same stubbing, but the peer answers with the given manifest instead of one mirroring us. */
+    private void stubManifestExchangeForPreview(FileChangeDetector.FileManifest remoteManifest)
+            throws IOException {
         when(mockProtocol.getTimeout()).thenReturn(30000);
         SyncProtocol.Message mockManifestMsg = mock(SyncProtocol.Message.class);
         when(mockManifestMsg.getParams()).thenReturn(new String[] {"0"});
         when(mockProtocol.waitForCommand(anyString(), anyLong())).thenReturn(mockManifestMsg);
-        when(mockProtocol.receiveManifest(anyInt()))
-                .thenReturn(FileChangeDetector.generateManifest(syncFolder, false, true));
+        when(mockProtocol.receiveManifest(anyInt())).thenReturn(remoteManifest);
+    }
+
+    /** A remote-only manifest entry; the metadata only has to be self-consistent. */
+    private static FileChangeDetector.FileInfo info(String path) {
+        return new FileChangeDetector.FileInfo(path, 4L, 1L, "md5-" + path);
     }
 
     private String getLastErrorMessage() {

@@ -491,13 +491,39 @@ public class SyncCoordinator {
         Predicate<String> senderIgnoredDir =
                 path -> senderIgnoreRules.isIgnoredWithAncestors(path, true);
 
+        // Under the .gitignore filter the local manifest lists only the files this side manages,
+        // so a receiver path missing from it is either a real local deletion or simply ignored
+        // here. The .gitignore rules tell the two apart: a path they match was never in the
+        // manifest to begin with and keeps the receiver's copy (the same reasoning the
+        // .filesyncignore guard encodes for mirror mode). Mirror mode disables the filter, so only
+        // .filesyncignore can apply there.
+        Predicate<String> unmanagedDeletion = senderIgnoredFile;
+        if (respectGitignore) {
+            GitignoreParser gitignoreRules = new GitignoreParser(syncFolder);
+            gitignoreRules.loadGitignoreFiles();
+            unmanagedDeletion =
+                    senderIgnoredFile.or(
+                            path -> gitignoreRules.isIgnoredWithAncestors(path, false));
+        }
+
         boolean strictMode = strictSyncModeSupplier.getAsBoolean();
+
+        // Deletion matching: mirror mode matches the whole deletion side, plain mode matches none
+        // of it - except under the .gitignore filter, where a managed file that is gone locally is
+        // a deletion the receiver follows (ignored files stay, see above).
         List<String> filesToDelete =
-                strictMode
+                strictMode || respectGitignore
                         ? FileChangeDetector.getFilesToDelete(
-                                localManifest, remoteManifest, senderIgnoredFile)
+                                localManifest, remoteManifest, unmanagedDeletion)
                         : new ArrayList<>();
         filesToDelete.sort(Comparator.naturalOrder());
+        if (!strictMode && !filesToDelete.isEmpty()) {
+            eventBus.post(
+                    new SyncEvent.LogEvent(
+                            filesToDelete.size()
+                                    + " file(s) deleted locally are deleted on the receiver"
+                                    + " (.gitignore mode)"));
+        }
 
         List<String> emptyDirsToDelete =
                 strictMode
@@ -533,7 +559,7 @@ public class SyncCoordinator {
                 FileChangeDetector.findRenames(
                         localManifest,
                         remoteManifest,
-                        senderIgnoredFile,
+                        unmanagedDeletion,
                         path -> isReceiverIgnored(path, remoteManifest));
         if (!renames.isEmpty()) {
             Set<String> renamedToPaths = new HashSet<>();
@@ -2879,12 +2905,12 @@ public class SyncCoordinator {
             sb.append(", Empty dirs to create: ")
                     .append(syncPlan.getEmptyDirectoriesToCreate().size());
         }
-        if (syncPlan.isStrictSyncMode()) {
+        if (!syncPlan.getFilesToDelete().isEmpty()) {
             sb.append(", Files to delete: ").append(syncPlan.getFilesToDelete().size());
-            if (!syncPlan.getEmptyDirectoriesToDelete().isEmpty()) {
-                sb.append(", Empty dirs to delete: ")
-                        .append(syncPlan.getEmptyDirectoriesToDelete().size());
-            }
+        }
+        if (!syncPlan.getEmptyDirectoriesToDelete().isEmpty()) {
+            sb.append(", Empty dirs to delete: ")
+                    .append(syncPlan.getEmptyDirectoriesToDelete().size());
         }
         eventBus.post(new SyncEvent.LogEvent(sb.toString()));
     }
