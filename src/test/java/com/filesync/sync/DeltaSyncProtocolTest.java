@@ -360,6 +360,23 @@ class DeltaSyncProtocolTest {
     }
 
     @Test
+    void sendFile_missingFile_throwsInsteadOfReturningUncompressed(@TempDir Path tempDir) {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        SyncProtocol protocol = new SyncProtocol(serial);
+
+        IOException thrown =
+                assertThrows(
+                        IOException.class,
+                        () -> protocol.sendFile(tempDir.toFile(), "missing.bin", (String) null));
+
+        assertTrue(thrown.getMessage().contains("File not found: missing.bin"));
+        assertTrue(
+                serial.getWrittenLines().stream()
+                        .anyMatch(l -> l.contains("ERROR") && l.contains("missing.bin")),
+                "the receiver must still be told the file is missing: " + serial.getWrittenLines());
+    }
+
+    @Test
     void sendFile_commandPhaseFailure_retriesThreeTimesWithoutCancel(@TempDir Path tempDir)
             throws IOException {
         ScriptedSerialPortManager serial = new ScriptedSerialPortManager();

@@ -2035,7 +2035,11 @@ public class SyncCoordinator {
                 long t0 = System.currentTimeMillis();
                 boolean sentOk = false;
                 try {
-                    sentOk = protocol.sendFile(syncFolder, rp, rpMd5);
+                    // sendFile's return value says whether the payload was compressed, not
+                    // whether it succeeded; a clean incompressible transfer returns false and
+                    // failures throw IOException.
+                    protocol.sendFile(syncFolder, rp, rpMd5);
+                    sentOk = true;
                 } catch (IOException | IllegalStateException e) {
                     if (e instanceof TransferCancelledException) {
                         // The peer cancelled the session; do not send the remaining
@@ -2510,9 +2514,12 @@ public class SyncCoordinator {
                         long t0 = System.currentTimeMillis();
                         boolean sentOk = false;
                         try {
-                            sentOk =
-                                    protocol.sendFile(
-                                            syncFolder, fileInfo.getPath(), fileInfo.getMd5());
+                            // The boolean return reports compression, not success: an
+                            // incompressible file (zip, already-compressed media, random binary)
+                            // returns false even when the transfer completed cleanly. Every
+                            // failure path throws instead.
+                            protocol.sendFile(syncFolder, fileInfo.getPath(), fileInfo.getMd5());
+                            sentOk = true;
                         } catch (IOException | IllegalStateException e) {
                             if (e instanceof TransferCancelledException) {
                                 // The peer cancelled the session; do not send the next file.

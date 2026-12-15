@@ -1664,20 +1664,22 @@ public class SyncProtocol {
      * the file's manifest md5 so the receiver can verify the decoded content before writing it
      * (skipped when {@code manifestMd5} is null/empty, e.g. fast mode).
      *
-     * @return true if file was compressed, false otherwise
+     * @return true if file was compressed, false otherwise — a false return does NOT mean the
+     *     transfer failed; failures throw
+     * @throws IOException if the file is missing or too large, or the transfer failed
      */
     public boolean sendFile(File baseDir, String relativePath, String manifestMd5)
             throws IOException {
         File file = new File(baseDir, relativePath);
         if (!file.exists() || !file.isFile()) {
             sendCommand(CMD_ERROR, "File not found: " + relativePath);
-            return false;
+            throw new IOException("File not found: " + relativePath);
         }
 
         // Check file size limit (2GB max due to integer array allocation)
         if (file.length() > Integer.MAX_VALUE) {
             sendCommand(CMD_ERROR, "File too large: " + relativePath + " (max 2GB)");
-            return false;
+            throw new IOException("File too large: " + relativePath + " (max 2GB)");
         }
 
         // Read file content

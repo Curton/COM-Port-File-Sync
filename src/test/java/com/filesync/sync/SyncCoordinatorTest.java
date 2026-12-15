@@ -32,6 +32,7 @@ import com.filesync.protocol.FileWriteException;
 import com.filesync.protocol.SyncProtocol;
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -371,6 +372,108 @@ class SyncCoordinatorTest {
 
         verify(mockEventBus, times(2)).post(isA(SyncEvent.ErrorEvent.class));
         assertEquals("Please select a sync folder first", getLastErrorMessage());
+    }
+
+    // ========== Sender success reporting (compression flag is not a success flag) ==========
+
+    /**
+     * {@code SyncProtocol.sendFile} returns whether the payload was compressed, not whether the
+     * transfer succeeded: an incompressible file (a zip, an already-compressed binary, random
+     * bytes) returns {@code false} after a completely successful transfer. The sender stored that
+     * value as its success flag and reported a completed large-file transfer as failed. Any real
+     * failure throws IOException instead.
+     */
+    @Test
+    void startSyncWithPlan_largeUncompressedFile_reportsSuccess() throws IOException {
+        long size = SyncProtocol.PARTIAL_DISK_WRITE_THRESHOLD_BYTES + 1L;
+        File large = new File(syncFolder, "payload.zip");
+        try (RandomAccessFile raf = new RandomAccessFile(large, "rw")) {
+            raf.setLength(size);
+        }
+        String md5 = "md5-payload";
+        SyncPreviewPlan plan =
+                new SyncPreviewPlan(
+                        List.of(new FileChangeDetector.FileInfo("payload.zip", size, 1L, md5)),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        size,
+                        false);
+        SyncCoordinator coordinator =
+                createCoordinator(() -> true, () -> true, () -> true, null, null, null);
+        coordinator.setExecutor(null);
+        when(mockProtocol.sendFile(any(File.class), eq("payload.zip"), eq(md5))).thenReturn(false);
+        when(mockProtocol.waitForWriteFailures()).thenReturn(Collections.emptySet());
+
+        coordinator.startSyncWithPlan(plan);
+
+        assertTrue(
+                postedEvents.stream()
+                        .anyMatch(
+                                e ->
+                                        e instanceof SyncEvent.LogEvent le
+                                                && le.getMessage()
+                                                        .contains("Sync completed successfully")),
+                "a clean uncompressed transfer must complete the sync; events were: "
+                        + postedEvents);
+        assertTrue(
+                postedEvents.stream().noneMatch(e -> e instanceof SyncEvent.ErrorEvent),
+                "no error may be posted; events were: " + postedEvents);
+        verify(mockProtocol).sendFile(syncFolder, "payload.zip", md5);
+        verify(mockProtocol).sendSyncComplete();
+        verify(mockProtocol, never()).sendTransferCancel();
+    }
+
+    @Test
+    void startSyncWithPlan_fallbackUncompressedFile_logsAndRecordsDelivery() throws IOException {
+        Files.writeString(new File(syncFolder, "small-uncompressed.bin").toPath(), "payload");
+        String md5 = "md5-small";
+        SyncPreviewPlan plan =
+                new SyncPreviewPlan(
+                        List.of(
+                                new FileChangeDetector.FileInfo(
+                                        "small-uncompressed.bin", 7L, 1L, md5)),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        7L,
+                        false);
+        SyncCoordinator coordinator =
+                createCoordinator(() -> true, () -> true, () -> true, null, null, null);
+        coordinator.setExecutor(null);
+        when(mockProtocol.sendBatch(anyList(), anyInt(), any(), any(File.class))).thenReturn(false);
+        when(mockProtocol.sendFile(any(File.class), eq("small-uncompressed.bin"), eq(md5)))
+                .thenReturn(false);
+        when(mockProtocol.waitForWriteFailures()).thenReturn(Collections.emptySet());
+
+        coordinator.startSyncWithPlan(plan);
+
+        assertTrue(
+                postedEvents.stream()
+                        .anyMatch(
+                                e ->
+                                        e instanceof SyncEvent.LogEvent le
+                                                && le.getMessage().contains("Syncing (fallback)")
+                                                && le.getMessage()
+                                                        .contains("small-uncompressed.bin")),
+                "the successful fallback transfer must be reported; events were: " + postedEvents);
+        assertTrue(
+                postedEvents.stream()
+                        .anyMatch(
+                                e ->
+                                        e instanceof SyncEvent.LogEvent le
+                                                && le.getMessage()
+                                                        .contains("Sync completed successfully")),
+                "the fallback transfer must complete the sync; events were: " + postedEvents);
+        assertTrue(
+                postedEvents.stream()
+                        .filter(e -> e instanceof SyncEvent.ErrorEvent)
+                        .map(e -> ((SyncEvent.ErrorEvent) e).getMessage())
+                        .noneMatch(m -> m.contains("Sync failed")),
+                "a successful uncompressed fallback must not fail the sync; events were: "
+                        + postedEvents);
+        verify(mockProtocol).sendSyncComplete();
+        verify(mockProtocol, never()).sendTransferCancel();
     }
 
     // ========== Medium tests: handleMkdir ==========

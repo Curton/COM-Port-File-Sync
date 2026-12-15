@@ -92,6 +92,14 @@ class HighSpeedSyncTest {
         assertTrue(app.isConnected() && peer.isConnected(), "the link must stay up");
         assertArrayEquals(
                 payload, Files.readAllBytes(new File(receiver.workspace(), "large.bin").toPath()));
+        assertTrue(
+                sender.logLines().stream().anyMatch(l -> l.contains("Sync completed successfully")),
+                "the sender must report success after an intact transfer; log was: "
+                        + sender.logLines());
+        assertTrue(
+                sender.logLines().stream().noneMatch(l -> l.contains("Sync failed")),
+                "the sender must not report a completed transfer as failed; log was: "
+                        + sender.logLines());
     }
 
     private static boolean fileMatches(File dir, String relativePath, byte[] expected) {
