@@ -2063,8 +2063,12 @@ public class SyncCoordinator {
         }
         cleanupEmptyDirectories(fromFile.getParentFile(), syncFolder);
         eventBus.post(new SyncEvent.LogEvent("File renamed: " + fromPath + " -> " + toPath));
-        flushSharedTextBetweenOperations();
+        // Send ACK before flushing shared text: an oversized shared-text flush blocks in
+        // waitForCommand(CMD_ACK), while the sender is still blocked in sendFileRename() waiting
+        // for our ACK (stashing CMD_SHARED_TEXT_DATA instead of ACKing it) — flushing first
+        // deadlocks both peers until the protocol timeout.
         protocol.sendAck();
+        flushSharedTextBetweenOperations();
     }
 
     /**
