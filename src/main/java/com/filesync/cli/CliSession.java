@@ -218,7 +218,11 @@ final class CliSession {
     private void onEvent(SyncEvent event) {
         switch (event.getType()) {
             case LOG -> println(((SyncEvent.LogEvent) event).getMessage());
-            case ERROR -> printErr(((SyncEvent.ErrorEvent) event).getMessage());
+            case ERROR -> {
+                String message = ((SyncEvent.ErrorEvent) event).getMessage();
+                printErr(message);
+                outcome.failureSignal(message);
+            }
             case SYNC_COMPLETE -> outcome.complete();
             case SYNC_CANCELLED -> outcome.cancelled();
             case CONNECTION_STATUS -> {
