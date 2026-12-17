@@ -1993,34 +1993,37 @@ public class SyncProtocol {
         }
 
         // Clean transfer: decode from the stage and write the target exactly like the buffered
-        // path, then drop the stage.
-        byte[] data;
+        // path, then drop the stage. The stage is dropped on every exit from here on — a failed
+        // size check, decode, verification or write leaves wire bytes that are unusable (a failed
+        // decode/verify cannot be salvaged into a prefix), so keeping it would leave a permanent
+        // .filesync-part next to the target.
         try {
-            data = Files.readAllBytes(stageFile.toPath());
-        } catch (IOException e) {
-            throw new IOException("Failed to read staged transfer for " + relativePath, e);
-        }
-        validateReceivedSize("file", relativePath, expectedSize, data);
-        if (compressed) {
-            data = CompressionUtil.decompress(data);
-        }
-        verifyManifestHash(relativePath, data, manifestMd5);
-        try (FileOutputStream fos = new FileOutputStream(targetFile)) {
-            fos.write(data);
-        } catch (IOException e) {
-            // The stage is redundant from here on: the payload travels with the exception for a
-            // deferred retry.
-            stageFile.delete();
-            fireWriteFailed(relativePath);
-            throw new FileWriteException(relativePath, data, lastModified, e.getMessage(), e);
-        }
+            byte[] data;
+            try {
+                data = Files.readAllBytes(stageFile.toPath());
+            } catch (IOException e) {
+                throw new IOException("Failed to read staged transfer for " + relativePath, e);
+            }
+            validateReceivedSize("file", relativePath, expectedSize, data);
+            if (compressed) {
+                data = CompressionUtil.decompress(data);
+            }
+            verifyManifestHash(relativePath, data, manifestMd5);
+            try (FileOutputStream fos = new FileOutputStream(targetFile)) {
+                fos.write(data);
+            } catch (IOException e) {
+                fireWriteFailed(relativePath);
+                throw new FileWriteException(relativePath, data, lastModified, e.getMessage(), e);
+            }
 
-        // Preserve sender timestamp so subsequent manifest comparisons match
-        if (lastModified > 0) {
-            targetFile.setLastModified(lastModified);
+            // Preserve sender timestamp so subsequent manifest comparisons match
+            if (lastModified > 0) {
+                targetFile.setLastModified(lastModified);
+            }
+            fireTransferConfirmed(relativePath, manifestMd5, data.length);
+        } finally {
+            deleteStageQuietly(stageFile);
         }
-        stageFile.delete();
-        fireTransferConfirmed(relativePath, manifestMd5, data.length);
     }
 
     /**

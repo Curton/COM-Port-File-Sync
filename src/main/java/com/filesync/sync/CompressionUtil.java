@@ -69,6 +69,13 @@ public class CompressionUtil {
     // GZIP magic number header
     private static final byte[] GZIP_MAGIC = new byte[] {0x1f, (byte) 0x8b};
 
+    /**
+     * Maximum decoded size accepted by {@link #decompress(byte[])} (defense in depth against OOM).
+     * Content larger than this is never compressed on the wire: the sender and receiver always run
+     * the same build, so a payload the sender compressed must be one the receiver can decode.
+     */
+    public static final int MAX_DECOMPRESSED_SIZE = 100 * 1024 * 1024;
+
     // Compression analysis thresholds
     private static final double ENTROPY_THRESHOLD = 7.5; // Shannon entropy threshold (max is 8.0)
     private static final double MIN_COMPRESSION_RATIO =
@@ -243,6 +250,11 @@ public class CompressionUtil {
         if (rawLength == 0) {
             return 0;
         }
+        if (rawLength > MAX_DECOMPRESSED_SIZE) {
+            // The receiver rejects decoding above MAX_DECOMPRESSED_SIZE, so such content is always
+            // sent raw (matching compressIfBeneficial).
+            return rawLength;
+        }
         // The sample stands in for the full array inside the decision: for files up to
         // SAMPLE_SIZE it IS the full content, and above that every internal check only ever
         // inspects the first SAMPLE_SIZE bytes (including the small-payload threshold, since a
@@ -304,13 +316,14 @@ public class CompressionUtil {
         }
     }
 
-    /** Decompress GZIP data. Rejects output exceeding 100 MB to prevent OOM. */
+    /**
+     * Decompress GZIP data. Rejects output exceeding {@link #MAX_DECOMPRESSED_SIZE} to prevent OOM.
+     */
     public static byte[] decompress(byte[] compressedData) throws IOException {
         if (compressedData == null || compressedData.length == 0) {
             return compressedData;
         }
 
-        final long MAX_DECOMPRESSED_SIZE = 100L * 1024 * 1024;
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try (GZIPInputStream gzis = new GZIPInputStream(new ByteArrayInputStream(compressedData))) {
             byte[] buffer = new byte[4096];
@@ -377,6 +390,12 @@ public class CompressionUtil {
     public static CompressedData compressIfBeneficial(String fileName, byte[] data)
             throws IOException {
         if (data == null || data.length == 0) {
+            return new CompressedData(data, false);
+        }
+        if (data.length > MAX_DECOMPRESSED_SIZE) {
+            // The receiver's decompression cap rejects larger output, so the sender must leave
+            // such content uncompressed; the raw byte-array path stays within the receiver's
+            // supported size range just like compressedSizeIfBeneficial.
             return new CompressedData(data, false);
         }
 
