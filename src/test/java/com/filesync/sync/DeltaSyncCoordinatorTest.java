@@ -1157,6 +1157,61 @@ class DeltaSyncCoordinatorTest {
         assertNotNull(captor.getValue().get("big.bin"));
     }
 
+    @Test
+    void handleDeltaSigRequest_skipsFileExceedingPerFileBlockCap() throws IOException {
+        // 10 KiB at 512-byte blocks = 20 blocks; 2 KiB = 4 blocks.
+        Files.write(tempDir.resolve("big.bin"), randomBytes(10 * 1024, 1));
+        Files.write(tempDir.resolve("ok.bin"), randomBytes(2 * 1024, 2));
+        int savedCap = SyncCoordinator.MAX_DELTA_SIGNATURE_BLOCKS_PER_FILE;
+        SyncCoordinator.MAX_DELTA_SIGNATURE_BLOCKS_PER_FILE = 10;
+        try {
+            createCoordinator().handleDeltaSigRequest(List.of("big.bin", "ok.bin"));
+        } finally {
+            SyncCoordinator.MAX_DELTA_SIGNATURE_BLOCKS_PER_FILE = savedCap;
+        }
+
+        ArgumentCaptor<SignatureSet> captor = ArgumentCaptor.forClass(SignatureSet.class);
+        verify(mockProtocol).sendDeltaSignatures(captor.capture());
+        SignatureSet sent = captor.getValue();
+        assertEquals(1, sent.size(), "oversized file must be omitted so the sender falls back");
+        assertNotNull(sent.get("ok.bin"));
+        assertNull(sent.get("big.bin"));
+        assertTrue(
+                postedEvents.stream()
+                        .anyMatch(
+                                e ->
+                                        e instanceof SyncEvent.LogEvent
+                                                && ((SyncEvent.LogEvent) e)
+                                                        .getMessage()
+                                                        .contains("too large for delta")),
+                "skipping an oversized file should be logged");
+    }
+
+    @Test
+    void handleDeltaSigRequest_skipsFileWhenTotalResponseCapExceeded() throws IOException {
+        byte[] first = randomBytes(10 * 1024, 1);
+        Files.write(tempDir.resolve("a.bin"), first);
+        Files.write(tempDir.resolve("b.bin"), randomBytes(10 * 1024, 2));
+        int encodedFirst =
+                SignatureUtil.compute("a.bin", first, SignatureUtil.chooseBlockSize(first.length))
+                        .encodedLength();
+        int savedCap = SyncCoordinator.MAX_DELTA_SIGNATURE_ENCODED_BYTES;
+        // Cap fits the first file exactly; adding the second would exceed the response budget.
+        SyncCoordinator.MAX_DELTA_SIGNATURE_ENCODED_BYTES = encodedFirst;
+        try {
+            createCoordinator().handleDeltaSigRequest(List.of("a.bin", "b.bin"));
+        } finally {
+            SyncCoordinator.MAX_DELTA_SIGNATURE_ENCODED_BYTES = savedCap;
+        }
+
+        ArgumentCaptor<SignatureSet> captor = ArgumentCaptor.forClass(SignatureSet.class);
+        verify(mockProtocol).sendDeltaSignatures(captor.capture());
+        SignatureSet sent = captor.getValue();
+        assertEquals(1, sent.size(), "second file should be omitted once the response cap is hit");
+        assertNotNull(sent.get("a.bin"));
+        assertNull(sent.get("b.bin"));
+    }
+
     // ========== handleIncomingFileDelta edge cases ==========
 
     @Test

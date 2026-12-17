@@ -1221,6 +1221,16 @@ public class FileSyncManager {
                                 "Connection lost - communication error: " + e.getMessage());
                     }
                 }
+            } catch (RuntimeException | Error t) {
+                // An unexpected runtime failure (including an OutOfMemoryError from a message
+                // handler) must not silently kill the listener thread and leave a half-dead link.
+                // Log it and keep the loop alive; the next poll retries on a clean stack.
+                if (t instanceof Error && !(t instanceof OutOfMemoryError)) {
+                    throw t;
+                }
+                if (running.get()) {
+                    eventBus.post(new SyncEvent.ErrorEvent("Unexpected listener error: " + t));
+                }
             }
         }
     }
