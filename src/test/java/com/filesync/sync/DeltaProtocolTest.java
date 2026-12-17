@@ -10,10 +10,12 @@ import com.filesync.delta.HashUtil;
 import com.filesync.delta.SignatureUtil;
 import com.filesync.protocol.SyncProtocol;
 import com.filesync.protocol.TransferCancelledException;
+import com.filesync.protocol.TransferRejectedException;
 import com.filesync.serial.XModemTransfer;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import org.junit.jupiter.api.Test;
@@ -96,6 +98,8 @@ class DeltaProtocolTest {
     void receiveFileDelta_md5MismatchThrowsAndDoesNotCorruptFile() throws IOException {
         ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
         SyncProtocol protocol = new SyncProtocol(serial);
+        List<String> writeFailures = new ArrayList<>();
+        protocol.setWriteFailedHandler(writeFailures::add);
 
         byte[] base = randomBytes(BLOCK * 2, 3);
         byte[] source = base.clone();
@@ -107,9 +111,9 @@ class DeltaProtocolTest {
         serial.feedBytes(ScriptedSerialPortManager.buildSohFrame(delta));
 
         // Pass a deliberately wrong MD5: reconstruction is correct but verification must fail.
-        IOException thrown =
+        TransferRejectedException thrown =
                 assertThrows(
-                        IOException.class,
+                        TransferRejectedException.class,
                         () ->
                                 protocol.receiveFileDelta(
                                         tempDir.toFile(),
@@ -124,6 +128,9 @@ class DeltaProtocolTest {
         assertTrue(
                 thrown.getMessage().contains("verification failed"),
                 "error must mention verification: " + thrown.getMessage());
+        assertTrue(
+                writeFailures.isEmpty(),
+                "stale-base MD5 rejection signals via BASE_STALE rather than writeFailed");
         // The base file must be left intact (write happens only after verification).
         assertArrayEquals(base, Files.readAllBytes(existing));
         // The rejection must notify the sender (naming this receiver state) so it does not
@@ -145,6 +152,8 @@ class DeltaProtocolTest {
     void receiveFileDelta_missingExistingFileThrows() throws IOException {
         ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
         SyncProtocol protocol = new SyncProtocol(serial);
+        List<String> writeFailures = new ArrayList<>();
+        protocol.setWriteFailedHandler(writeFailures::add);
 
         byte[] base = randomBytes(BLOCK * 2, 4);
         byte[] source = base.clone();
@@ -154,9 +163,9 @@ class DeltaProtocolTest {
         // No existing file on disk.
         serial.feedBytes(ScriptedSerialPortManager.buildSohFrame(delta));
 
-        IOException thrown =
+        TransferRejectedException thrown =
                 assertThrows(
-                        IOException.class,
+                        TransferRejectedException.class,
                         () ->
                                 protocol.receiveFileDelta(
                                         tempDir.toFile(),
@@ -171,6 +180,7 @@ class DeltaProtocolTest {
         assertTrue(
                 thrown.getMessage().contains("existing file missing"),
                 "error must mention missing base: " + thrown.getMessage());
+        assertTrue(writeFailures.contains("missing.bin"));
     }
 
     @Test
@@ -187,9 +197,9 @@ class DeltaProtocolTest {
         tempDir.resolve("dirlike.bin").toFile().mkdirs();
         serial.feedBytes(ScriptedSerialPortManager.buildSohFrame(delta));
 
-        IOException thrown =
+        TransferRejectedException thrown =
                 assertThrows(
-                        IOException.class,
+                        TransferRejectedException.class,
                         () ->
                                 protocol.receiveFileDelta(
                                         tempDir.toFile(),
@@ -349,6 +359,8 @@ class DeltaProtocolTest {
     void receiveFileAppend_md5MismatchThrowsAndDoesNotCorruptFile() throws IOException {
         ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
         SyncProtocol protocol = new SyncProtocol(serial);
+        List<String> writeFailures = new ArrayList<>();
+        protocol.setWriteFailedHandler(writeFailures::add);
 
         byte[] base = randomBytes(200, 23);
         byte[] tail = randomBytes(30, 24);
@@ -359,9 +371,9 @@ class DeltaProtocolTest {
 
         // A wrong final MD5 simulates a receiver base that does not byte-match the sender's
         // prefix (e.g. a CRLF/LF variant): the append must be rejected before any write.
-        IOException thrown =
+        TransferRejectedException thrown =
                 assertThrows(
-                        IOException.class,
+                        TransferRejectedException.class,
                         () ->
                                 protocol.receiveFileAppend(
                                         tempDir.toFile(),
@@ -376,6 +388,9 @@ class DeltaProtocolTest {
         assertTrue(
                 thrown.getMessage().contains("verification failed"),
                 "error must mention verification: " + thrown.getMessage());
+        assertTrue(
+                writeFailures.isEmpty(),
+                "stale-base MD5 rejection signals via BASE_STALE rather than writeFailed");
         assertArrayEquals(base, Files.readAllBytes(existing), "base file must be left intact");
         // The rejection must notify the sender (naming this receiver state) so it does not
         // repeat the same rejected append on every sync.
@@ -396,6 +411,8 @@ class DeltaProtocolTest {
     void receiveFileAppend_baseSizeDriftThrows() throws IOException {
         ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
         SyncProtocol protocol = new SyncProtocol(serial);
+        List<String> writeFailures = new ArrayList<>();
+        protocol.setWriteFailedHandler(writeFailures::add);
 
         byte[] base = randomBytes(200, 25);
         byte[] tail = randomBytes(30, 26);
@@ -406,9 +423,9 @@ class DeltaProtocolTest {
 
         // Announce a base size that does not match the on-disk file: the receiver state drifted
         // since the manifest exchange, so the append must not be applied.
-        IOException thrown =
+        TransferRejectedException thrown =
                 assertThrows(
-                        IOException.class,
+                        TransferRejectedException.class,
                         () ->
                                 protocol.receiveFileAppend(
                                         tempDir.toFile(),
@@ -423,6 +440,7 @@ class DeltaProtocolTest {
         assertTrue(
                 thrown.getMessage().contains("size drifted"),
                 "error must mention the drift: " + thrown.getMessage());
+        assertTrue(writeFailures.contains("app.log"));
         assertArrayEquals(base, Files.readAllBytes(existing));
     }
 
@@ -430,13 +448,15 @@ class DeltaProtocolTest {
     void receiveFileAppend_missingExistingFileThrows() throws IOException {
         ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
         SyncProtocol protocol = new SyncProtocol(serial);
+        List<String> writeFailures = new ArrayList<>();
+        protocol.setWriteFailedHandler(writeFailures::add);
 
         byte[] tail = randomBytes(30, 27);
         serial.feedBytes(ScriptedSerialPortManager.buildSohFrame(tail));
 
-        IOException thrown =
+        TransferRejectedException thrown =
                 assertThrows(
-                        IOException.class,
+                        TransferRejectedException.class,
                         () ->
                                 protocol.receiveFileAppend(
                                         tempDir.toFile(),
@@ -451,6 +471,7 @@ class DeltaProtocolTest {
         assertTrue(
                 thrown.getMessage().contains("existing file missing"),
                 "error must mention missing base: " + thrown.getMessage());
+        assertTrue(writeFailures.contains("missing.log"));
     }
 
     @Test
@@ -465,9 +486,9 @@ class DeltaProtocolTest {
         Files.write(existing, base);
         serial.feedBytes(ScriptedSerialPortManager.buildSohFrame(tail));
 
-        IOException thrown =
+        TransferRejectedException thrown =
                 assertThrows(
-                        IOException.class,
+                        TransferRejectedException.class,
                         () ->
                                 protocol.receiveFileAppend(
                                         tempDir.toFile(),
@@ -499,9 +520,9 @@ class DeltaProtocolTest {
 
         // A final size beyond the 2 GB in-memory reconstruction limit must be rejected before
         // the reconstruction buffer is allocated or anything is written.
-        IOException thrown =
+        TransferRejectedException thrown =
                 assertThrows(
-                        IOException.class,
+                        TransferRejectedException.class,
                         () ->
                                 protocol.receiveFileAppend(
                                         tempDir.toFile(),

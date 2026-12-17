@@ -30,6 +30,7 @@ import com.filesync.delta.SignatureUtil;
 import com.filesync.protocol.BatchTransferSession;
 import com.filesync.protocol.FileWriteException;
 import com.filesync.protocol.SyncProtocol;
+import com.filesync.protocol.TransferRejectedException;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -271,7 +272,7 @@ class DeltaSyncCoordinatorTest {
     }
 
     @Test
-    void handleIncomingFileDelta_md5MismatchReThrows() throws IOException {
+    void handleIncomingFileDelta_recoverableRejectionIsLoggedWithoutThrowing() throws IOException {
         Files.write(tempDir.resolve("big.bin"), randomBytes(1024, 7));
         SyncProtocol.Message msg = mock(SyncProtocol.Message.class);
         when(msg.getParam(0)).thenReturn("big.bin");
@@ -279,7 +280,43 @@ class DeltaSyncCoordinatorTest {
         when(msg.getParamAsBoolean(2)).thenReturn(false);
         when(msg.getParams())
                 .thenReturn(new String[] {"big.bin", "50", "false", "100", "1024", "abc"});
-        doThrow(new IOException("Delta reconstruction verification failed for big.bin"))
+        doThrow(new TransferRejectedException("Delta reconstruction verification failed for big.bin"))
+                .when(mockProtocol)
+                .receiveFileDelta(
+                        any(File.class),
+                        anyString(),
+                        anyInt(),
+                        anyBoolean(),
+                        anyLong(),
+                        anyLong(),
+                        nullable(String.class),
+                        nullable(String.class));
+
+        SyncCoordinator coordinator = createCoordinator();
+        coordinator.handleIncomingFileDelta(msg);
+
+        assertFalse(coordinator.isSyncing(), "syncing flag must clear after rejected delta");
+        verify(pendingWriteService, never()).markWritten(anyString());
+        verify(mockEventBus).post(isA(SyncEvent.SyncControlRefreshEvent.class));
+        verify(mockEventBus)
+                .post(
+                        argThat(
+                                e ->
+                                        e instanceof SyncEvent.ErrorEvent err
+                                                && err.getMessage()
+                                                        .contains("verification failed")));
+    }
+
+    @Test
+    void handleIncomingFileDelta_transportIoExceptionReThrows() throws IOException {
+        Files.write(tempDir.resolve("big.bin"), randomBytes(1024, 7));
+        SyncProtocol.Message msg = mock(SyncProtocol.Message.class);
+        when(msg.getParam(0)).thenReturn("big.bin");
+        when(msg.getParamAsInt(1)).thenReturn(50);
+        when(msg.getParamAsBoolean(2)).thenReturn(false);
+        when(msg.getParams())
+                .thenReturn(new String[] {"big.bin", "50", "false", "100", "1024", "abc"});
+        doThrow(new IOException("Serial port closed"))
                 .when(mockProtocol)
                 .receiveFileDelta(
                         any(File.class),
@@ -1079,6 +1116,44 @@ class DeltaSyncCoordinatorTest {
         verify(pendingWriteService).enqueue(syncFolder, "app.log", reconstructed, 100L, "locked");
         verify(mockEventBus).post(isA(SyncEvent.SyncControlRefreshEvent.class));
         verify(mockEventBus, never()).post(isA(SyncEvent.SyncCompleteEvent.class));
+    }
+
+    @Test
+    void handleIncomingFileAppend_recoverableRejectionIsLoggedWithoutThrowing() throws IOException {
+        SyncProtocol.Message msg = mock(SyncProtocol.Message.class);
+        when(msg.getParam(0)).thenReturn("app.log");
+        when(msg.getParamAsInt(1)).thenReturn(50);
+        when(msg.getParamAsBoolean(2)).thenReturn(false);
+        when(msg.getParams())
+                .thenReturn(
+                        new String[] {
+                            "app.log", "50", "false", "100", "600", "650", "abc"
+                        });
+        doThrow(new TransferRejectedException("Cannot apply append: receiver file size drifted"))
+                .when(mockProtocol)
+                .receiveFileAppend(
+                        any(File.class),
+                        anyString(),
+                        anyInt(),
+                        anyBoolean(),
+                        anyLong(),
+                        anyLong(),
+                        anyLong(),
+                        nullable(String.class),
+                        nullable(String.class));
+
+        SyncCoordinator coordinator = createCoordinator();
+        coordinator.handleIncomingFileAppend(msg);
+
+        assertFalse(coordinator.isSyncing(), "syncing flag must clear after rejected append");
+        verify(pendingWriteService, never()).markWritten(anyString());
+        verify(mockEventBus).post(isA(SyncEvent.SyncControlRefreshEvent.class));
+        verify(mockEventBus)
+                .post(
+                        argThat(
+                                e ->
+                                        e instanceof SyncEvent.ErrorEvent err
+                                                && err.getMessage().contains("size drifted")));
     }
 
     // ========== selectDeltaCandidates branches ==========

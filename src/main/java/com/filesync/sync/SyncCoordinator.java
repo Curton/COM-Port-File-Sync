@@ -7,9 +7,9 @@ import com.filesync.delta.SignatureSet;
 import com.filesync.delta.SignatureUtil;
 import com.filesync.protocol.BatchTransferSession;
 import com.filesync.protocol.FileWriteException;
-import com.filesync.protocol.ManifestMismatchException;
 import com.filesync.protocol.SyncProtocol;
 import com.filesync.protocol.TransferCancelledException;
+import com.filesync.protocol.TransferRejectedException;
 import com.filesync.util.IoUtil;
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -1194,6 +1194,7 @@ public class SyncCoordinator {
             throws IOException {
         syncing.set(true);
         FileWriteException lockedTarget = null;
+        TransferRejectedException rejected = null;
         try {
             String relativePath = transfer.receive();
             pendingFileWriteService.markWritten(relativePath);
@@ -1202,6 +1203,12 @@ public class SyncCoordinator {
             // The transfer succeeded but the target file is locked by another program: queue it
             // for a user decision instead of dropping it or tearing down the connection.
             lockedTarget = e;
+        } catch (TransferRejectedException e) {
+            // Recoverable protocol/receiver-state rejection (e.g. manifest/MD5 mismatch, missing
+            // or drifted base). The wire stream is still aligned and the protocol layer already
+            // recorded the write failure (and sent CMD_BASE_STALE where applicable), so keep the
+            // session alive instead of escalating to a communication failure.
+            rejected = e;
         } finally {
             // A transfer that just ended — success or failure — proves the peer was on the line.
             // Stamp liveness here, before the watchdog can measure silence from the last block:
@@ -1226,6 +1233,9 @@ public class SyncCoordinator {
                     lockedTarget.getData(),
                     lockedTarget.getLastModified(),
                     lockedTarget.getMessage());
+        } else if (rejected != null) {
+            eventBus.post(new SyncEvent.SyncControlRefreshEvent());
+            eventBus.post(new SyncEvent.ErrorEvent(rejected.getMessage()));
         }
     }
 
@@ -1236,35 +1246,28 @@ public class SyncCoordinator {
             onSyncIdle.run();
             return;
         }
-        try {
-            receiveSingleFileTransfer(
-                    syncFolder,
-                    () -> {
-                        String relativePath = msg.getParam(0);
-                        int size = msg.getParamAsInt(1);
-                        boolean compressed = msg.getParamAsBoolean(2);
-                        long lastModified = msg.getParams().length > 3 ? msg.getParamAsLong(3) : 0L;
-                        String manifestMd5 = msg.getParams().length > 4 ? msg.getParam(4) : null;
+        receiveSingleFileTransfer(
+                syncFolder,
+                () -> {
+                    String relativePath = msg.getParam(0);
+                    int size = msg.getParamAsInt(1);
+                    boolean compressed = msg.getParamAsBoolean(2);
+                    long lastModified = msg.getParams().length > 3 ? msg.getParamAsLong(3) : 0L;
+                    String manifestMd5 = msg.getParams().length > 4 ? msg.getParam(4) : null;
 
-                        eventBus.post(new SyncEvent.LogEvent("Receiving file: " + relativePath));
-                        protocol.sendAck();
-                        resolveSafe(syncFolder, relativePath);
-                        protocol.receiveFile(
-                                syncFolder,
-                                relativePath,
-                                size,
-                                compressed,
-                                lastModified,
-                                manifestMd5);
-                        eventBus.post(new SyncEvent.LogEvent("File received: " + relativePath));
-                        return relativePath;
-                    });
-        } catch (ManifestMismatchException e) {
-            // The decoded content did not reproduce the announced manifest md5. The protocol
-            // layer already reported the path as a write failure; these bytes must not be
-            // written or retried, so the file is left alone and retransferred next sync.
-            eventBus.post(new SyncEvent.ErrorEvent(e.getMessage()));
-        }
+                    eventBus.post(new SyncEvent.LogEvent("Receiving file: " + relativePath));
+                    protocol.sendAck();
+                    resolveSafe(syncFolder, relativePath);
+                    protocol.receiveFile(
+                            syncFolder,
+                            relativePath,
+                            size,
+                            compressed,
+                            lastModified,
+                            manifestMd5);
+                    eventBus.post(new SyncEvent.LogEvent("File received: " + relativePath));
+                    return relativePath;
+                });
     }
 
     /**
@@ -1309,8 +1312,9 @@ public class SyncCoordinator {
     /**
      * Receiver-side handler for {@link SyncProtocol#CMD_FILE_DELTA}: receive the delta, reconstruct
      * the file from the existing local copy, verify the MD5, and write it. A locked-target write
-     * failure queues the reconstructed bytes for deferred retry; an MD5 mismatch or decode error
-     * re-throws so the listen loop can restart (the file is re-evaluated on the next sync).
+     * failure queues the reconstructed bytes for deferred retry; a recoverable protocol/base
+     * rejection ({@link TransferRejectedException}) is logged as an error without tearing down the
+     * link so the file can be re-evaluated on the next sync.
      */
     public void handleIncomingFileDelta(SyncProtocol.Message msg) throws IOException {
         File syncFolder = syncFolderSupplier.get();
@@ -1351,8 +1355,9 @@ public class SyncCoordinator {
      * Receiver-side handler for {@link SyncProtocol#CMD_FILE_APPEND}: receive only the appended
      * tail of a file whose prefix matches the local copy, verify the reconstruction against the
      * sender's raw MD5, and write it. Failure handling mirrors {@link #handleIncomingFileDelta}: a
-     * locked-target write failure queues the reconstructed bytes for deferred retry; any other
-     * failure re-throws so the listen loop can restart (the file is re-evaluated on the next sync).
+     * locked-target write failure queues the reconstructed bytes for deferred retry; a recoverable
+     * protocol/base rejection ({@link TransferRejectedException}) is logged as an error without
+     * tearing down the link so the file can be re-evaluated on the next sync.
      */
     public void handleIncomingFileAppend(SyncProtocol.Message msg) throws IOException {
         File syncFolder = syncFolderSupplier.get();

@@ -1261,6 +1261,147 @@ class FileSyncManagerTest {
         }
     }
 
+    /**
+     * Regression: a recoverable receiver-side rejection of a delta (e.g. MD5 mismatch against a
+     * stale base) sends {@code CMD_BASE_STALE} and logs an error, but must keep the listen loop
+     * and connection alive instead of escalating to a communication failure and tearing down the
+     * link.
+     */
+    @Test
+    void incomingDeltaMd5Mismatch_sendsBaseStaleAndKeepsConnectionAlive() throws Exception {
+        File folder = tempDir.resolve("delta-mismatch").toFile();
+        folder.mkdirs();
+        File doc = new File(folder, "doc.txt");
+        Files.writeString(doc.toPath(), "hello", StandardCharsets.UTF_8);
+
+        byte[] newBytes = "world".getBytes(StandardCharsets.UTF_8);
+        com.filesync.delta.FileSignatures sigs =
+                com.filesync.delta.SignatureUtil.compute("doc.txt", doc);
+        byte[] delta = com.filesync.delta.DeltaEncoder.encode(newBytes, sigs);
+
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        try {
+            fsm.startListening("TEST");
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+
+            // Announce a mismatched sourceMd5 so delta verification rejects the transfer.
+            serial.feedLine(
+                    "[[SYNC:FILE_DELTA:doc.txt:"
+                            + delta.length
+                            + ":false:0:"
+                            + newBytes.length
+                            + ":00000000000000000000000000000000]]");
+            serial.feedBytes(ScriptedSerialPortManager.buildSohFrame(delta));
+
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(l -> l.startsWith("[[SYNC:BASE_STALE:doc.txt:")),
+                    Duration.ofSeconds(5));
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.ErrorEvent err
+                                                            && err.getMessage()
+                                                                    .contains(
+                                                                            "verification failed")),
+                    Duration.ofSeconds(5));
+
+            // The link must stay up so the sender can receive BASE_STALE and continue the session.
+            assertTrue(fsm.isRunning(), "Listen loop must stay running after delta MD5 rejection");
+            assertTrue(
+                    fsm.isConnectionAlive(),
+                    "Connection must stay alive after delta MD5 rejection");
+            assertEquals("hello", Files.readString(doc.toPath(), StandardCharsets.UTF_8));
+
+            // Subsequent frames (heartbeat) are still processed on the live connection.
+            int acksBefore =
+                    (int)
+                            serial.getWrittenLines().stream()
+                                    .filter(l -> l.equals("[[SYNC:HEARTBEAT_ACK]]"))
+                                    .count();
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                            .filter(l -> l.equals("[[SYNC:HEARTBEAT_ACK]]"))
+                                            .count()
+                                    > acksBefore,
+                    Duration.ofSeconds(5));
+            assertTrue(fsm.isConnectionAlive());
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    /**
+     * Regression: a recoverable receiver-side rejection of an append (e.g. drifted base size)
+     * must keep the connection alive and report the path in {@code CMD_WRITE_FAILURES} when the
+     * session completes.
+     */
+    @Test
+    void incomingAppendBaseDrift_keepsConnectionAliveAndReportsWriteFailure() throws Exception {
+        File folder = tempDir.resolve("append-drift").toFile();
+        folder.mkdirs();
+        File log = new File(folder, "app.log");
+        Files.writeString(log.toPath(), "hello", StandardCharsets.UTF_8);
+
+        byte[] tail = " world".getBytes(StandardCharsets.UTF_8);
+
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        try {
+            fsm.startListening("TEST");
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+
+            // Announce baseSize=99 (actual is 5) so applyReceivedAppend rejects for size drift.
+            serial.feedLine(
+                    "[[SYNC:FILE_APPEND:app.log:"
+                            + tail.length
+                            + ":false:0:99:"
+                            + (99 + tail.length)
+                            + ":00000000000000000000000000000000]]");
+            serial.feedBytes(ScriptedSerialPortManager.buildSohFrame(tail));
+
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.ErrorEvent err
+                                                            && err.getMessage()
+                                                                    .contains("size drifted")),
+                    Duration.ofSeconds(5));
+
+            assertTrue(fsm.isRunning(), "Listen loop must stay running after append base drift");
+            assertTrue(
+                    fsm.isConnectionAlive(),
+                    "Connection must stay alive after append base drift");
+            assertEquals("hello", Files.readString(log.toPath(), StandardCharsets.UTF_8));
+
+            serial.feedLine("[[SYNC:SYNC_COMPLETE]]");
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(l -> l.contains("WRITE_FAILURES") && l.contains("app.log")),
+                    Duration.ofSeconds(5));
+            assertTrue(fsm.isConnectionAlive());
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
     @Test
     void cancellingWhileThePeerIsStillStreamingDoesNotPurgeTheInboundStream() throws Exception {
         // The receiving side has no sync worker to interrupt: its cancel is written from the

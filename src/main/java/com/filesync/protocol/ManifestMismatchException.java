@@ -9,7 +9,7 @@ import java.io.IOException;
  * path as a write failure ({@code CMD_WRITE_FAILURES}) so the sender's optimistic confirmation is
  * withdrawn, and the file is retransferred in full on the next sync.
  */
-public class ManifestMismatchException extends IOException {
+public class ManifestMismatchException extends TransferRejectedException {
 
     public ManifestMismatchException(String message) {
         super(message);

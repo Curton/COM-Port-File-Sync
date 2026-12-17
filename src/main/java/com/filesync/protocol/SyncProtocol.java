@@ -1041,10 +1041,11 @@ public class SyncProtocol {
      *
      * <p>A write failure (e.g. the target is locked) throws {@link FileWriteException} carrying the
      * reconstructed bytes (read back from the stage on that rare path) so the caller can queue a
-     * deferred retry. An MD5 mismatch or decode error throws a plain {@link IOException} so the
-     * caller can request a full retransfer; the MD5 mismatch first sends a {@link #CMD_BASE_STALE}
-     * notification so the sender does not repeat the rejected transfer against the same stale
-     * receiver state on every sync.
+     * deferred retry. A recoverable rejection after the wire payload completes (missing base, size
+     * or decode error, or MD5 mismatch) records the path as a write failure and throws {@link
+     * TransferRejectedException} so the session stays alive for the next sync; the MD5 mismatch
+     * also sends a {@link #CMD_BASE_STALE} notification so the sender does not repeat the rejected
+     * transfer against the same stale receiver state on every sync.
      *
      * @param baseDir base directory containing the existing file
      * @param relativePath relative path of the file
@@ -1072,15 +1073,32 @@ public class SyncProtocol {
                         true,
                         "Delta transfer of " + relativePath + " cancelled by sender",
                         "Failed to receive file delta for " + relativePath);
-        validateReceivedSize("file delta", relativePath, expectedSize, payload);
+        try {
+            validateReceivedSize("file delta", relativePath, expectedSize, payload);
+        } catch (IOException e) {
+            fireWriteFailed(relativePath);
+            throw new TransferRejectedException(e.getMessage(), e);
+        }
 
         // The delta itself stays in memory (it is the wire payload, bounded by expectedSize); the
         // memory hogs it replaces are the full existing-file and reconstructed-file arrays.
-        byte[] deltaBytes = compressed ? CompressionUtil.decompress(payload) : payload;
+        byte[] deltaBytes;
+        if (compressed) {
+            try {
+                deltaBytes = CompressionUtil.decompress(payload);
+            } catch (IOException e) {
+                fireWriteFailed(relativePath);
+                throw new TransferRejectedException(
+                        "Cannot apply delta: failed to decompress payload for " + relativePath, e);
+            }
+        } else {
+            deltaBytes = payload;
+        }
 
         File existing = new File(baseDir, relativePath);
         if (!existing.exists() || !existing.isFile()) {
-            throw new IOException(
+            fireWriteFailed(relativePath);
+            throw new TransferRejectedException(
                     "Cannot apply delta: existing file missing on receiver: " + relativePath);
         }
         // The existing-file check above guarantees the stage's parent already exists
@@ -1099,9 +1117,11 @@ public class SyncProtocol {
             reconstructedBytes = DeltaDecoder.decodeInto(baseFile, deltaIn, out);
         } catch (IOException e) {
             // A malformed delta (decode error) or an unreadable base: nothing was written to the
-            // target, so dropping the stage and rethrowing is enough.
+            // target, so dropping the stage and rejecting the transfer keeps the link alive.
             deleteStageQuietly(stageFile);
-            throw e;
+            fireWriteFailed(relativePath);
+            throw new TransferRejectedException(
+                    "Cannot apply delta for " + relativePath + ": " + e.getMessage(), e);
         }
 
         // Verify reconstruction against the sender's MD5 to guard against a stale signature
@@ -1110,7 +1130,7 @@ public class SyncProtocol {
         if (sourceMd5 != null && !sourceMd5.isEmpty() && !sourceMd5.equals(actualMd5)) {
             deleteStageQuietly(stageFile);
             sendBaseStale(relativePath, existing);
-            throw new IOException(
+            throw new TransferRejectedException(
                     "Delta reconstruction verification failed for "
                             + relativePath
                             + " (expected "
@@ -1203,12 +1223,14 @@ public class SyncProtocol {
      * mismatch is rejected before anything is written.
      *
      * <p>As with {@link #receiveFileDelta}, a write failure (e.g. locked target) throws {@link
-     * FileWriteException} carrying the reconstructed full bytes for deferred retry; any other
-     * failure throws a plain {@link IOException} so the caller can request a full retransfer. The
-     * MD5 mismatch first sends a {@link #CMD_BASE_STALE} notification so the sender does not repeat
-     * the rejected transfer against the same stale receiver state on every sync. The existing bytes
-     * are streamed straight from disk into the reconstruction buffer, so only one full-size array
-     * is held in memory.
+     * FileWriteException} carrying the reconstructed full bytes for deferred retry; a recoverable
+     * rejection after the wire payload completes (missing/drifted base, size mismatch, decode
+     * error, or MD5 mismatch) records the path as a write failure and throws {@link
+     * TransferRejectedException} so the session stays alive for the next sync. The MD5 mismatch
+     * also sends a {@link #CMD_BASE_STALE} notification so the sender does not repeat the rejected
+     * transfer against the same stale receiver state on every sync. The existing bytes are streamed
+     * straight from disk into the reconstruction buffer, so only one full-size array is held in
+     * memory.
      *
      * <p>Tails above {@link #PARTIAL_DISK_WRITE_THRESHOLD_BYTES} are staged to disk while
      * receiving; an interrupted transfer merges the verified tail prefix into the existing file
@@ -1356,22 +1378,35 @@ public class SyncProtocol {
             String finalMd5,
             String manifestMd5)
             throws IOException {
-        validateReceivedSize("file append", relativePath, expectedSize, payload);
+        try {
+            validateReceivedSize("file append", relativePath, expectedSize, payload);
+        } catch (IOException e) {
+            fireWriteFailed(relativePath);
+            throw new TransferRejectedException(e.getMessage(), e);
+        }
 
         byte[] tail;
         if (compressed) {
-            tail = CompressionUtil.decompress(payload);
+            try {
+                tail = CompressionUtil.decompress(payload);
+            } catch (IOException e) {
+                fireWriteFailed(relativePath);
+                throw new TransferRejectedException(
+                        "Cannot apply append: failed to decompress payload for " + relativePath, e);
+            }
             payload = null; // release the compressed copy before building the reconstruction
         } else {
             tail = payload;
         }
 
         if (!existing.exists() || !existing.isFile()) {
-            throw new IOException(
+            fireWriteFailed(relativePath);
+            throw new TransferRejectedException(
                     "Cannot apply append: existing file missing on receiver: " + relativePath);
         }
         if (existing.length() != baseSize) {
-            throw new IOException(
+            fireWriteFailed(relativePath);
+            throw new TransferRejectedException(
                     "Cannot apply append: receiver file size drifted for "
                             + relativePath
                             + " (expected "
@@ -1381,11 +1416,13 @@ public class SyncProtocol {
                             + ")");
         }
         if (finalSize < 0 || finalSize > Integer.MAX_VALUE) {
-            throw new IOException(
+            fireWriteFailed(relativePath);
+            throw new TransferRejectedException(
                     "Append target too large for " + relativePath + ": " + finalSize + " bytes");
         }
         if (finalSize != baseSize + tail.length) {
-            throw new IOException(
+            fireWriteFailed(relativePath);
+            throw new TransferRejectedException(
                     "Append size mismatch for "
                             + relativePath
                             + ": announced "
@@ -1403,15 +1440,27 @@ public class SyncProtocol {
                 int want = (int) Math.min(8192, baseSize - copied);
                 int read = fis.read(reconstructed, (int) copied, want);
                 if (read < 0) {
-                    throw new IOException(
+                    fireWriteFailed(relativePath);
+                    throw new TransferRejectedException(
                             "Cannot apply append: receiver file changed mid-transfer for "
                                     + relativePath);
                 }
                 copied += read;
             }
+        } catch (TransferRejectedException e) {
+            throw e;
+        } catch (IOException e) {
+            fireWriteFailed(relativePath);
+            throw new TransferRejectedException(
+                    "Cannot apply append: failed to read base file for "
+                            + relativePath
+                            + ": "
+                            + e.getMessage(),
+                    e);
         }
         if (existing.length() != baseSize) {
-            throw new IOException(
+            fireWriteFailed(relativePath);
+            throw new TransferRejectedException(
                     "Cannot apply append: receiver file changed mid-transfer for " + relativePath);
         }
         System.arraycopy(tail, 0, reconstructed, (int) baseSize, tail.length);
@@ -1419,7 +1468,7 @@ public class SyncProtocol {
         String actualMd5 = HashUtil.md5Hex(reconstructed);
         if (finalMd5 != null && !finalMd5.isEmpty() && !finalMd5.equals(actualMd5)) {
             sendBaseStale(relativePath, existing);
-            throw new IOException(
+            throw new TransferRejectedException(
                     "Append reconstruction verification failed for "
                             + relativePath
                             + " (expected "
