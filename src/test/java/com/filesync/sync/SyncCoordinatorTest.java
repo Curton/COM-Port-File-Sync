@@ -1067,6 +1067,39 @@ class SyncCoordinatorTest {
     }
 
     @Test
+    void handleIncomingFileData_invalidPathRejectsBeforeAck() throws IOException {
+        SyncCoordinator coordinator =
+                createCoordinator(() -> true, () -> true, () -> true, null, null, null);
+        SyncProtocol.Message mockMsg = mock(SyncProtocol.Message.class);
+        when(mockMsg.getParam(0)).thenReturn("../escape.txt");
+        when(mockMsg.getParamAsInt(1)).thenReturn(100);
+        when(mockMsg.getParamAsBoolean(2)).thenReturn(false);
+        when(mockMsg.getParams()).thenReturn(new String[] {"../escape.txt", "100", "false", "0"});
+
+        coordinator.handleIncomingFileData(mockMsg);
+
+        verify(mockProtocol, never()).sendAck();
+        verify(mockProtocol).sendError(anyString());
+        verify(mockProtocol, never())
+                .receiveFile(
+                        any(File.class),
+                        anyString(),
+                        anyInt(),
+                        anyBoolean(),
+                        anyLong(),
+                        nullable(String.class));
+        verify(pendingWriteService, never()).markWritten(anyString());
+        assertFalse(syncing.get(), "a rejected path must still clear syncing");
+        assertTrue(
+                postedEvents.stream()
+                        .anyMatch(
+                                e ->
+                                        e instanceof SyncEvent.ErrorEvent err
+                                                && err.getMessage().contains("Invalid path rejected")),
+                "the rejection must be reported to the user");
+    }
+
+    @Test
     void handleIncomingFileData_callsSyncIdle_whenSyncFolderNull() throws IOException {
         File nullFolder = null;
         SyncCoordinator coordinatorWithNullFolder =
