@@ -73,16 +73,28 @@ public class FileDropService {
             return;
         }
 
-        // The claim shares SyncProtocol's write lock with SharedTextService's flush gate: the busy
-        // check plus wire write on the other thread become one atomic step against this claim, so
-        // a text frame can never land inside the announce/handshake window where the peer drains
-        // it as stale bytes.
+        // The claim shares SyncProtocol's write lock with SharedTextService's flush gate and
+        // FileSyncManager's protocol-exchange gate: re-checking the busy flags inside the lock
+        // makes the check and claim atomic against concurrent shared-text flushes and blocking
+        // protocol exchanges (preview/preflight/remote fetch).
         boolean claimed;
+        boolean blockedByBusy = false;
         protocol.lockWire();
         try {
-            claimed = transferInProgress.compareAndSet(false, true);
+            if (syncingSupplier.getAsBoolean() || transferBusySupplier.getAsBoolean()) {
+                blockedByBusy = true;
+                claimed = false;
+            } else {
+                claimed = transferInProgress.compareAndSet(false, true);
+            }
         } finally {
             protocol.unlockWire();
+        }
+        if (blockedByBusy) {
+            eventBus.post(
+                    new SyncEvent.ErrorEvent(
+                            "Dropped file transfer blocked while a transfer is in progress"));
+            return;
         }
         if (!claimed) {
             eventBus.post(new SyncEvent.ErrorEvent("Dropped file transfer is already running"));
@@ -135,14 +147,26 @@ public class FileDropService {
             return;
         }
 
-        // Claim before packing: once the busy flag is up no sync session can open, so the packed
-        // archive cannot lose the line between its creation and its announce.
+        // Claim before packing: re-check the busy flags under the wire lock so a concurrent
+        // protocol exchange or XMODEM transfer cannot slip in between the fast check and the claim.
         boolean claimed;
+        boolean blockedByBusy = false;
         protocol.lockWire();
         try {
-            claimed = transferInProgress.compareAndSet(false, true);
+            if (syncingSupplier.getAsBoolean() || transferBusySupplier.getAsBoolean()) {
+                blockedByBusy = true;
+                claimed = false;
+            } else {
+                claimed = transferInProgress.compareAndSet(false, true);
+            }
         } finally {
             protocol.unlockWire();
+        }
+        if (blockedByBusy) {
+            eventBus.post(
+                    new SyncEvent.ErrorEvent(
+                            "Dropped items transfer blocked while a transfer is in progress"));
+            return;
         }
         if (!claimed) {
             eventBus.post(new SyncEvent.ErrorEvent("Dropped file transfer is already running"));

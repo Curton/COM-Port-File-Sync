@@ -30,6 +30,7 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -75,14 +76,14 @@ public class SyncProtocol {
     // order.
     private final ByteArrayOutputStream pendingLine = new ByteArrayOutputStream();
 
-    // Flag to indicate a synchronous command wait (waitForCommand, or a caller using
-    // setAwaitingCommand around its own receiveCommand loop) is actively reading from the
-    // serial stream. When true, the listener loop must pause to avoid stealing the response
+    // Reference-counted depth of synchronous command waits (waitForCommand, or a caller using
+    // setAwaitingCommand around its own receiveCommand loop) actively reading from the
+    // serial stream. While > 0, the listener loop must pause to avoid stealing the response
     // that the synchronous caller is waiting for. Unlike syncing /
-    // senderBlockingProtocolExchange, this is only set during the actual
+    // senderBlockingProtocolExchange, this is only active during the actual
     // serial read — not during local CPU/disk work such as manifest generation
     // — so the listener loop can keep ACKing the peer's heartbeats.
-    private final AtomicBoolean awaitingCommand = new AtomicBoolean(false);
+    private final AtomicInteger awaitingCommandDepth = new AtomicInteger(0);
     private final AtomicBoolean transferCancelSentInRetry = new AtomicBoolean(false);
 
     // Async messages (e.g. SHARED_TEXT, DIRECTION_CHANGE) that arrived while a synchronous
@@ -2683,8 +2684,7 @@ public class SyncProtocol {
                 md5 != null ? md5 : "");
 
         long startTime = System.currentTimeMillis();
-        awaitingCommand.set(true);
-        claimCommandLine();
+        enterCommandWait();
         try {
             while (System.currentTimeMillis() - startTime < timeoutMs) {
                 Message msg = receiveCommand();
@@ -2717,8 +2717,7 @@ public class SyncProtocol {
             throw new IOException(
                     "Timeout waiting for rename acknowledgment: " + fromPath + " -> " + toPath);
         } finally {
-            releaseCommandLine();
-            awaitingCommand.set(false);
+            exitCommandWait();
         }
     }
 
@@ -3022,8 +3021,7 @@ public class SyncProtocol {
      * when the peer sends CMD_CANCEL.
      */
     public Message waitForCommand(String expectedCommand) throws IOException {
-        awaitingCommand.set(true);
-        claimCommandLine();
+        enterCommandWait();
         try {
             long startTime = System.currentTimeMillis();
             while (System.currentTimeMillis() - startTime < timeoutMs) {
@@ -3041,8 +3039,7 @@ public class SyncProtocol {
             }
             throw new IOException("Timeout waiting for command: " + expectedCommand);
         } finally {
-            releaseCommandLine();
-            awaitingCommand.set(false);
+            exitCommandWait();
         }
     }
 
@@ -3060,8 +3057,7 @@ public class SyncProtocol {
         if (maxIdleMs <= 0) {
             return waitForCommand(expectedCommand);
         }
-        awaitingCommand.set(true);
-        claimCommandLine();
+        enterCommandWait();
         try {
             long startTime = System.currentTimeMillis();
             long lastActivity = startTime;
@@ -3115,8 +3111,7 @@ public class SyncProtocol {
                 lastActivity = System.currentTimeMillis();
             }
         } finally {
-            releaseCommandLine();
-            awaitingCommand.set(false);
+            exitCommandWait();
         }
     }
 
@@ -3224,7 +3219,17 @@ public class SyncProtocol {
      * stealing the response.
      */
     public boolean isAwaitingCommand() {
-        return awaitingCommand.get();
+        return awaitingCommandDepth.get() > 0;
+    }
+
+    private void enterCommandWait() {
+        awaitingCommandDepth.incrementAndGet();
+        claimCommandLine();
+    }
+
+    private void exitCommandWait() {
+        releaseCommandLine();
+        awaitingCommandDepth.updateAndGet(v -> Math.max(0, v - 1));
     }
 
     /**
@@ -3235,11 +3240,10 @@ public class SyncProtocol {
      * listener loop would keep racing them for the response bytes.
      */
     public void setAwaitingCommand(boolean value) {
-        awaitingCommand.set(value);
         if (value) {
-            claimCommandLine();
+            enterCommandWait();
         } else {
-            releaseCommandLine();
+            exitCommandWait();
         }
     }
 
@@ -3267,7 +3271,7 @@ public class SyncProtocol {
         } finally {
             lineHandover.unlock();
         }
-        awaitingCommand.set(false);
+        awaitingCommandDepth.set(0);
         interleaveSuppressed.set(false);
         transferCancelSentInRetry.set(false);
         stashedMessages.clear();

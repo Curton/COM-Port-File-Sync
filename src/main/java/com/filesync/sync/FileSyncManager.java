@@ -164,7 +164,7 @@ public class FileSyncManager {
                         running::get,
                         connectionAlive::get,
                         syncing::get,
-                        protocol::isXmodemInProgress,
+                        this::isProtocolExchangeBusy,
                         sharedTextService::flushIfIdle);
 
         this.syncCoordinator =
@@ -186,7 +186,8 @@ public class FileSyncManager {
         // The coordinator opens/closes the exchange gate around the actual manifest round-trip so
         // heartbeats keep flowing during the local-only manifest scan; read timeouts it reports
         // tear the link down immediately instead of idling until the next heartbeat check.
-        syncCoordinator.setProtocolExchangeGate(senderBlockingProtocolExchange::set);
+        syncCoordinator.setProtocolExchangeGate(
+                this::tryAcquireProtocolExchangeGate, this::releaseProtocolExchangeGate);
         syncCoordinator.setCommunicationFailureReporter(
                 connectionService::reportCommunicationFailure);
         // The manifest round-trip and the folder-context preflight both swap the command timeout
@@ -319,25 +320,36 @@ public class FileSyncManager {
     }
 
     /**
-     * Returns true when sync or XMODEM transfer is in progress. Direction change is not allowed
-     * during this time.
+     * Returns true when sync, XMODEM transfer, drop transfer, or a sender-side blocking protocol
+     * exchange (preflight, preview manifest round-trip, remote fetch) is in progress. Direction
+     * change and concurrent transfers are not allowed during this time.
      */
     public boolean isTransferBusy() {
         return syncCoordinator.isSyncing()
                 || protocol.isXmodemInProgress()
-                || fileDropService.isTransferInProgress();
+                || fileDropService.isTransferInProgress()
+                || senderBlockingProtocolExchange.get();
+    }
+
+    /** Package-private for tests that need to wait specifically for XMODEM to start. */
+    boolean isXmodemTransferInProgress() {
+        return protocol.isXmodemInProgress();
     }
 
     /**
-     * True while the serial line is owned by a transfer in any phase: raw XMODEM block exchange, or
-     * a drop transfer's pre-block window (file read, compression, announce, ACK wait). Shared text
-     * must queue behind this gate — the between-block hooks on both ends deliver it in the gaps —
-     * instead of writing a frame that can land inside the peer's transfer handshake, where it would
-     * be drained as stale bytes and silently lost. Deliberately excludes {@code syncing}: the
-     * coordinator's between-operation boundaries are safe flush points for queued text.
+     * True while the serial line is owned by a transfer or a blocking protocol exchange: raw XMODEM
+     * block exchange, a drop transfer's pre-block window (file read, compression, announce, ACK
+     * wait), or a sender-side blocking protocol exchange (preflight, preview manifest round-trip,
+     * remote fetch). Shared text must queue behind this gate — the between-block hooks on both ends
+     * deliver it in the gaps and protocol exchanges flush on release — instead of writing a frame
+     * that can land inside the peer's transfer handshake or steal the command line. Deliberately
+     * excludes {@code syncing}: the coordinator's between-operation boundaries are safe flush
+     * points for queued text.
      */
     private boolean isSharedTextTransferBusy() {
-        return protocol.isXmodemInProgress() || fileDropService.isTransferInProgress();
+        return protocol.isXmodemInProgress()
+                || fileDropService.isTransferInProgress()
+                || senderBlockingProtocolExchange.get();
     }
 
     public boolean isConnectionAlive() {
@@ -592,29 +604,39 @@ public class FileSyncManager {
      * @return remote sync folder path (normalized), or empty string on timeout/error
      */
     public String requestRemoteFolderContext() {
-        synchronized (senderBlockingExchangeLock) {
-            if (!roleNegotiationService.isSender()) {
-                return "";
-            }
-            File folder = getSyncFolder();
-            if (folder == null || !folder.exists()) {
-                return "";
-            }
-            senderBlockingProtocolExchange.set(true);
-            try {
-                int savedTimeout = protocol.getTimeout();
-                protocol.setTimeout(FOLDER_CONTEXT_TIMEOUT_MS);
-                try {
-                    protocol.sendFolderContextRequest();
-                    return protocol.receiveFolderContextResponse();
-                } finally {
-                    protocol.setTimeout(savedTimeout);
+        boolean flushSharedText = false;
+        try {
+            synchronized (senderBlockingExchangeLock) {
+                if (!roleNegotiationService.isSender()) {
+                    return "";
                 }
-            } catch (IOException e) {
-                return "";
-            } finally {
-                senderBlockingProtocolExchange.set(false);
-                connectionService.recordMessageActivity();
+                File folder = getSyncFolder();
+                if (folder == null || !folder.exists()) {
+                    return "";
+                }
+                if (!tryAcquireProtocolExchangeGate()) {
+                    return "";
+                }
+                try {
+                    int savedTimeout = protocol.getTimeout();
+                    protocol.setTimeout(FOLDER_CONTEXT_TIMEOUT_MS);
+                    try {
+                        protocol.sendFolderContextRequest();
+                        return protocol.receiveFolderContextResponse();
+                    } finally {
+                        protocol.setTimeout(savedTimeout);
+                    }
+                } catch (IOException e) {
+                    return "";
+                } finally {
+                    releaseProtocolExchangeGate();
+                    connectionService.recordMessageActivity();
+                    flushSharedText = true;
+                }
+            }
+        } finally {
+            if (flushSharedText) {
+                flushSharedTextIfIdleAfterExchange();
             }
         }
     }
@@ -699,6 +721,9 @@ public class FileSyncManager {
         if (syncing.get()) {
             throw new IllegalStateException("Sync already in progress");
         }
+        if (isTransferBusy()) {
+            throw new IllegalStateException("Another transfer is in progress");
+        }
         if (getSyncFolder() == null || !getSyncFolder().exists()) {
             throw new IllegalStateException("Please select a sync folder first");
         }
@@ -715,6 +740,7 @@ public class FileSyncManager {
             throw new RuntimeException("Failed to build sync preview: " + e.getMessage(), e);
         } finally {
             connectionService.recordMessageActivity();
+            flushSharedTextIfIdleAfterExchange();
         }
     }
 
@@ -967,14 +993,18 @@ public class FileSyncManager {
             String remoteErrorPrefix,
             String ioFailurePrefix,
             boolean ioFailureIsError) {
-        synchronized (senderBlockingExchangeLock) {
-            if (!ready.getAsBoolean()) {
-                return null;
-            }
-            final long portEpoch = serialPort.currentEpoch();
+        boolean flushSharedText = false;
+        try {
+            synchronized (senderBlockingExchangeLock) {
+                if (!ready.getAsBoolean()) {
+                    return null;
+                }
+                if (!tryAcquireProtocolExchangeGate()) {
+                    return null;
+                }
+                final long portEpoch = serialPort.currentEpoch();
 
-            senderBlockingProtocolExchange.set(true);
-            protocol.setAwaitingCommand(true);
+                protocol.setAwaitingCommand(true);
 
             try {
                 sendRequest.sendRequest();
@@ -1037,11 +1067,17 @@ public class FileSyncManager {
                 } else {
                     eventBus.post(new SyncEvent.LogEvent(ioFailurePrefix + e.getMessage()));
                 }
-            } finally {
-                senderBlockingProtocolExchange.set(false);
-                protocol.setAwaitingCommand(false);
+                } finally {
+                    protocol.setAwaitingCommand(false);
+                    releaseProtocolExchangeGate();
+                    flushSharedText = true;
+                }
+                return null;
             }
-            return null;
+        } finally {
+            if (flushSharedText) {
+                flushSharedTextIfIdleAfterExchange();
+            }
         }
     }
 
@@ -1478,6 +1514,29 @@ public class FileSyncManager {
         roleNegotiationService.resetForReconnect();
         if (clearBufferedText) {
             sharedTextService.clearPendingSharedText();
+        }
+    }
+
+    private boolean tryAcquireProtocolExchangeGate() {
+        protocol.lockWire();
+        try {
+            if (protocol.isXmodemInProgress() || fileDropService.isTransferInProgress()) {
+                return false;
+            }
+            senderBlockingProtocolExchange.set(true);
+            return true;
+        } finally {
+            protocol.unlockWire();
+        }
+    }
+
+    private void releaseProtocolExchangeGate() {
+        senderBlockingProtocolExchange.set(false);
+    }
+
+    private void flushSharedTextIfIdleAfterExchange() {
+        if (!syncing.get()) {
+            sharedTextService.flushIfIdle();
         }
     }
 

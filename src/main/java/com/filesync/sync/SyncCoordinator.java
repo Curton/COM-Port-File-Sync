@@ -72,12 +72,13 @@ public class SyncCoordinator {
     private final Runnable heartbeatTouch;
 
     /**
-     * Opens/closes the sender-side protocol-exchange gate while a synchronous serial exchange is in
-     * flight, so the heartbeat scheduler pauses outbound heartbeats (concurrent writes to the
-     * serial stream would interleave frames). No-op unless wired via {@link
-     * #setProtocolExchangeGate(Consumer)}.
+     * Acquires/releases the sender-side protocol-exchange gate while a synchronous serial exchange
+     * is in flight, pausing outbound heartbeats and mutually excluding concurrent transfers
+     * (drop/shared text). No-op unless wired via {@link #setProtocolExchangeGate}.
      */
-    private Consumer<Boolean> protocolExchangeGate = value -> {};
+    private BooleanSupplier protocolExchangeGateAcquirer = () -> true;
+
+    private Runnable protocolExchangeGateReleaser = () -> {};
 
     /**
      * Reports unrecoverable link failures (e.g. read timeouts) so the connection layer tears the
@@ -280,7 +281,18 @@ public class SyncCoordinator {
     }
 
     public void setProtocolExchangeGate(Consumer<Boolean> gate) {
-        this.protocolExchangeGate = gate != null ? gate : value -> {};
+        Consumer<Boolean> safeGate = gate != null ? gate : value -> {};
+        this.protocolExchangeGateAcquirer =
+                () -> {
+                    safeGate.accept(true);
+                    return true;
+                };
+        this.protocolExchangeGateReleaser = () -> safeGate.accept(false);
+    }
+
+    public void setProtocolExchangeGate(BooleanSupplier tryAcquire, Runnable release) {
+        this.protocolExchangeGateAcquirer = tryAcquire != null ? tryAcquire : () -> true;
+        this.protocolExchangeGateReleaser = release != null ? release : () -> {};
     }
 
     /**
@@ -471,14 +483,17 @@ public class SyncCoordinator {
         // The lock (not just the timeout swap) spans the whole round-trip: a concurrent preflight
         // excluded only from the field would still race this wait for the same response frames.
         synchronized (exchangeWindowLock) {
-            int savedTimeout = protocol.getTimeout();
-            protocol.setTimeout((int) MANIFEST_WAIT_TOTAL_MS);
             // The protocol-exchange gate opens only now, after local manifest generation: hashing
             // the local tree touches no serial I/O, and holding the gate open during it silences
             // outbound heartbeats long enough (folder walks can take a minute) for the idle peer
             // to declare "Connection lost - no heartbeat response" and tear the link down
-            // mid-preview.
-            protocolExchangeGate.accept(true);
+            // mid-preview. Acquiring atomically also rejects entering the wire if a drop or
+            // shared-text transfer claimed it while the local scan ran.
+            if (!protocolExchangeGateAcquirer.getAsBoolean()) {
+                throw new IOException("Another transfer is in progress");
+            }
+            int savedTimeout = protocol.getTimeout();
+            protocol.setTimeout((int) MANIFEST_WAIT_TOTAL_MS);
             try {
                 if (session != null) {
                     exitSyncIfCancelled(session);
@@ -498,8 +513,8 @@ public class SyncCoordinator {
                                 : -1;
                 remoteManifest = protocol.receiveManifest(expectedManifestSize);
             } finally {
-                protocolExchangeGate.accept(false);
                 protocol.setTimeout(savedTimeout);
+                protocolExchangeGateReleaser.run();
             }
         }
 
@@ -2471,16 +2486,18 @@ public class SyncCoordinator {
                     try {
                         SignatureSet fetched;
                         synchronized (exchangeWindowLock) {
+                            if (!protocolExchangeGateAcquirer.getAsBoolean()) {
+                                throw new IOException("Another transfer is in progress");
+                            }
                             int savedTimeout = protocol.getTimeout();
                             protocol.setTimeout((int) DELTA_SIG_WAIT_TOTAL_MS);
-                            protocolExchangeGate.accept(true);
                             try {
                                 fetched =
                                         protocol.requestDeltaSignatures(
                                                 candidatePaths, DELTA_SIG_WAIT_IDLE_MS);
                             } finally {
-                                protocolExchangeGate.accept(false);
                                 protocol.setTimeout(savedTimeout);
+                                protocolExchangeGateReleaser.run();
                             }
                         }
                         for (String path : candidatePaths) {

@@ -506,9 +506,9 @@ class FileSyncManagerTest {
                     Duration.ofSeconds(5));
             serial.feedLine("[[SYNC:FILE_CONTENT_XFER:4096]]");
 
-            // isTransferBusy covers the XMODEM flag, so this waits for the transfer itself rather
-            // than for the ACK that precedes it.
-            waitUntil(fsm::isTransferBusy, Duration.ofSeconds(5));
+            // Wait for the XMODEM session itself to start: isTransferBusy is already true during
+            // the preceding command exchange because senderBlockingProtocolExchange is active.
+            waitUntil(fsm::isXmodemTransferInProgress, Duration.ofSeconds(5));
 
             fsm.cancelRemoteFetch();
 
@@ -1665,6 +1665,235 @@ class FileSyncManagerTest {
             }
         } finally {
             SyncCoordinator.DELTA_SIG_WAIT_IDLE_MS = productionIdleMs;
+        }
+    }
+
+    /**
+     * Regression: while previewSync() is waiting on CMD_MANIFEST_DATA, senderBlockingProtocolExchange
+     * must gate both FileDropService and SharedTextService (including oversized shared text that
+     * would otherwise call waitForCommand(ACK) and steal commandLineOwner). Once preview settles,
+     * queued shared text must flush automatically.
+     */
+    @Test
+    void previewSync_blocksDropAndQueuesSharedText_withoutStealingCommandLine() throws Exception {
+        File folder = tempDir.resolve("preview-gate").toFile();
+        folder.mkdirs();
+        File dropFile = tempDir.resolve("dropped.txt").toFile();
+        Files.writeString(dropFile.toPath(), "drop-payload");
+
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        try {
+            fsm.startListening("TEST");
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+            serial.feedLine("[[SYNC:ROLE_NEGOTIATE:1:1]]");
+            waitUntil(fsm::isRoleNegotiated, Duration.ofSeconds(5));
+
+            CountDownLatch previewFinished = new CountDownLatch(1);
+            Thread previewThread =
+                    new Thread(
+                            () -> {
+                                try {
+                                    fsm.previewSync();
+                                } catch (RuntimeException ignored) {
+                                    // Cancelled intentionally below to unwind after verifying ACK.
+                                } finally {
+                                    previewFinished.countDown();
+                                }
+                            },
+                            "fsm-test-preview-gate");
+            previewThread.start();
+
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(l -> l.contains("MANIFEST_REQ")),
+                    Duration.ofSeconds(5));
+            assertTrue(
+                    fsm.isTransferBusy(),
+                    "isTransferBusy must be true during preview manifest exchange");
+
+            // Drop file must be rejected instead of writing CMD_DROP_FILE / stealing the line.
+            fsm.sendDropFile(dropFile);
+            assertTrue(
+                    serial.getWrittenLines().stream().noneMatch(l -> l.contains("DROP_FILE")),
+                    "CMD_DROP_FILE must not be sent during preview: " + serial.getWrittenLines());
+            assertTrue(
+                    events.stream()
+                            .anyMatch(
+                                    e ->
+                                            e instanceof SyncEvent.ErrorEvent ee
+                                                    && ee.getMessage().contains("blocked")),
+                    "Drop attempt during preview should report blocked error: " + events);
+
+            // Oversized shared text must queue instead of starting XMODEM / waitForCommand(ACK).
+            fsm.sendSharedText("A".repeat(4096), false);
+            assertTrue(
+                    serial.getWrittenLines().stream()
+                            .noneMatch(l -> l.contains("SHARED_TEXT_DATA")),
+                    "Oversized shared text must not be sent during preview: "
+                            + serial.getWrittenLines());
+
+            // Replace pending slot with an inline shared text so we can observe automatic flush
+            // after preview finishes without needing an XMODEM ACK responder.
+            fsm.sendSharedText("after-preview", false);
+            assertTrue(
+                    serial.getWrittenLines().stream().noneMatch(l -> l.contains("SHARED_TEXT")),
+                    "Inline shared text must stay queued during preview: "
+                            + serial.getWrittenLines());
+
+            // Preview thread still owns the command line: feeding CMD_CANCEL unwinds it cleanly.
+            serial.feedLine("[[SYNC:CANCEL]]");
+            assertTrue(
+                    previewFinished.await(5, TimeUnit.SECONDS),
+                    "Preview thread must unwind promptly on CMD_CANCEL");
+            previewThread.join(5_000);
+
+            // Once preview releases the protocol exchange gate, the queued shared text flushes.
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(l -> l.contains("SHARED_TEXT:")),
+                    Duration.ofSeconds(5));
+            assertFalse(
+                    fsm.isTransferBusy(),
+                    "isTransferBusy must be false after preview finishes");
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    /**
+     * Regression: preflight (requestRemoteFolderContext) must gate concurrent drops and shared
+     * text, receive its own FOLDER_CONTEXT_DATA cleanly, and flush queued shared text afterward.
+     */
+    @Test
+    void preflightFolderContext_blocksDropAndFlushesQueuedSharedTextOnExit() throws Exception {
+        File folder = tempDir.resolve("preflight-gate").toFile();
+        folder.mkdirs();
+        File dropFile = tempDir.resolve("preflight-drop.txt").toFile();
+        Files.writeString(dropFile.toPath(), "drop-payload");
+
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        try {
+            fsm.startListening("TEST");
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+            serial.feedLine("[[SYNC:ROLE_NEGOTIATE:1:1]]");
+            waitUntil(fsm::isRoleNegotiated, Duration.ofSeconds(5));
+
+            AtomicReference<String> remoteFolder = new AtomicReference<>();
+            CountDownLatch preflightDone = new CountDownLatch(1);
+            Thread preflightThread =
+                    new Thread(
+                            () -> {
+                                remoteFolder.set(fsm.requestRemoteFolderContext());
+                                preflightDone.countDown();
+                            },
+                            "fsm-test-preflight-gate");
+            preflightThread.start();
+
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(l -> l.contains("FOLDER_CONTEXT_REQ")),
+                    Duration.ofSeconds(5));
+            assertTrue(
+                    fsm.isTransferBusy(),
+                    "isTransferBusy must be true during folder-context preflight");
+
+            fsm.sendDropFile(dropFile);
+            fsm.sendSharedText("after-preflight", false);
+            assertTrue(
+                    serial.getWrittenLines().stream()
+                            .noneMatch(
+                                    l -> l.contains("DROP_FILE") || l.contains("SHARED_TEXT")),
+                    "Drop and shared text must stay off the wire during preflight: "
+                            + serial.getWrittenLines());
+
+            String encodedRemote = SyncProtocol.encodePathForProtocol("/remote/project");
+            serial.feedLine("[[SYNC:FOLDER_CONTEXT_DATA:" + encodedRemote + "]]");
+            assertTrue(
+                    preflightDone.await(5, TimeUnit.SECONDS),
+                    "Preflight must receive its response cleanly");
+            assertEquals("/remote/project", remoteFolder.get());
+
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(l -> l.contains("SHARED_TEXT:")),
+                    Duration.ofSeconds(5));
+            assertFalse(fsm.isTransferBusy());
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    /**
+     * Regression: reverse mutual exclusion — while a drop transfer owns the wire, previewSync()
+     * and requestRemoteFolderContext() must not enter a protocol exchange.
+     */
+    @Test
+    void activeDropTransfer_blocksPreviewAndPreflight() throws Exception {
+        File folder = tempDir.resolve("drop-blocks-preview").toFile();
+        folder.mkdirs();
+        File dropFile = tempDir.resolve("active-drop.txt").toFile();
+        Files.writeString(dropFile.toPath(), "drop-payload");
+
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        try {
+            fsm.startListening("TEST");
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+            serial.feedLine("[[SYNC:ROLE_NEGOTIATE:1:1]]");
+            waitUntil(fsm::isRoleNegotiated, Duration.ofSeconds(5));
+
+            CountDownLatch dropFinished = new CountDownLatch(1);
+            Thread dropThread =
+                    new Thread(
+                            () -> {
+                                fsm.sendDropFile(dropFile);
+                                dropFinished.countDown();
+                            },
+                            "fsm-test-active-drop");
+            dropThread.start();
+
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(l -> l.contains("DROP_FILE")),
+                    Duration.ofSeconds(5));
+            assertTrue(fsm.isTransferBusy());
+
+            assertThrows(
+                    IllegalStateException.class,
+                    fsm::previewSync,
+                    "previewSync must be rejected while a drop transfer is active");
+            assertEquals(
+                    "",
+                    fsm.requestRemoteFolderContext(),
+                    "requestRemoteFolderContext must not run while a drop transfer is active");
+            assertTrue(
+                    serial.getWrittenLines().stream()
+                            .noneMatch(
+                                    l ->
+                                            l.contains("MANIFEST_REQ")
+                                                    || l.contains("FOLDER_CONTEXT_REQ")),
+                    "Preview/preflight must not write to the wire during a drop transfer");
+
+            serial.feedLine("[[SYNC:CANCEL]]");
+            assertTrue(dropFinished.await(5, TimeUnit.SECONDS));
+            assertFalse(fsm.isTransferBusy());
+        } finally {
+            stopQuietly(fsm);
         }
     }
 
