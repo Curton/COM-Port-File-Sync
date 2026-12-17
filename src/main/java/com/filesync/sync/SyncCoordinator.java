@@ -159,6 +159,26 @@ public class SyncCoordinator {
     static final long MIN_DELTA_SIZE = 8 * 1024L;
 
     /**
+     * Maximum number of full blocks for which the receiver will compute and return signatures for a
+     * single file in one {@link #handleDeltaSigRequest} response. Applies to large files whose
+     * signature list would otherwise grow without bound in memory (signature objects cost roughly
+     * 40-50 bytes each on the heap); a file above the cap is omitted from the {@link SignatureSet},
+     * so the sender treats it as "no signatures" and falls back to a full transfer. At the maximum
+     * block size of 8192 bytes this admits files up to 1 GiB (about 6 MiB of heap / 1.5 MiB
+     * encoded). Package-private and non-final so tests can shrink it; production uses the default.
+     */
+    static int MAX_DELTA_SIGNATURE_BLOCKS_PER_FILE = 131_072;
+
+    /**
+     * Maximum total encoded size of all {@link FileSignatures} entries returned in one {@link
+     * #handleDeltaSigRequest} response (roughly 12 bytes per block). Bounds the heap and serial
+     * payload of the whole response independent of how many candidates the sender requests; paths
+     * that would push the response past the cap are omitted and fall back to full transfer.
+     * Package-private and non-final so tests can shrink it; production uses the default.
+     */
+    static int MAX_DELTA_SIGNATURE_ENCODED_BYTES = 16 * 1024 * 1024;
+
+    /**
      * Minimum interval between manifest progress events. Generation reports every file; without a
      * throttle a large tree floods the EDT via the event bus, with one it makes an otherwise-silent
      * phase visibly move.
@@ -1285,15 +1305,43 @@ public class SyncCoordinator {
         syncing.set(true);
         try {
             List<FileSignatures> entries = new ArrayList<>();
+            int encodedBytes = 0;
             for (String path : paths) {
                 try {
                     File file = resolveSafe(syncFolder, path);
                     if (!file.exists() || !file.isFile()) {
                         continue;
                     }
-                    entries.add(SignatureUtil.compute(path, file));
-                } catch (IOException e) {
-                    // Skip unreadable files; sender falls back to full transfer.
+                    long fileSize = file.length();
+                    int blockSize = SignatureUtil.chooseBlockSize(fileSize);
+                    long blockCount = fileSize / blockSize;
+                    if (blockCount > MAX_DELTA_SIGNATURE_BLOCKS_PER_FILE) {
+                        eventBus.post(
+                                new SyncEvent.LogEvent(
+                                        "Skipping signature for "
+                                                + path
+                                                + ": file too large for delta signatures ("
+                                                + blockCount
+                                                + " blocks, limit "
+                                                + MAX_DELTA_SIGNATURE_BLOCKS_PER_FILE
+                                                + ")"));
+                        continue;
+                    }
+                    FileSignatures sigs = SignatureUtil.compute(path, file);
+                    int encodedLength = sigs.encodedLength();
+                    if (encodedBytes + encodedLength > MAX_DELTA_SIGNATURE_ENCODED_BYTES) {
+                        eventBus.post(
+                                new SyncEvent.LogEvent(
+                                        "Skipping signature for "
+                                                + path
+                                                + ": signature response size limit exceeded"));
+                        continue;
+                    }
+                    entries.add(sigs);
+                    encodedBytes += encodedLength;
+                } catch (IOException | RuntimeException e) {
+                    // Skip unreadable files; sender falls back to full transfer. Runtime errors
+                    // are caught per file so one bad path cannot kill the listener thread.
                     eventBus.post(
                             new SyncEvent.LogEvent(
                                     "Skipping signature for " + path + ": " + e.getMessage()));
@@ -2938,7 +2986,6 @@ public class SyncCoordinator {
         }
         eventBus.post(new SyncEvent.LogEvent(sb.toString()));
     }
-
 
     private void cleanupEmptyDirectories(File directory, File syncFolder) {
         if (directory == null || !directory.exists() || !directory.isDirectory()) {
