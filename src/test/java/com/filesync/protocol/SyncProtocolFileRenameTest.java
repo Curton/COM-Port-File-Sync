@@ -24,8 +24,8 @@ class SyncProtocolFileRenameTest {
 
     /**
      * Serves scripted frames as raw bytes and records everything sent. The protocol reads the
-     * command stream byte by byte (so it can hand the line to an XMODEM session between two
-     * bytes), so the double serves bytes rather than whole lines.
+     * command stream byte by byte (so it can hand the line to an XMODEM session between two bytes),
+     * so the double serves bytes rather than whole lines.
      */
     private static final class FakeSerialPort extends SerialPortManager {
         private final Queue<Byte> inbox = new ConcurrentLinkedQueue<>();

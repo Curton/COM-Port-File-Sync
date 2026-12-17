@@ -16,13 +16,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * A {@link SerialPortManager} that never touches real hardware: it serves scripted protocol frames
  * from a byte queue, captures outbound {@link #writeLine(String)} calls, and can be flipped into a
  * mode where a read throws to simulate a communication failure. {@link #available()} reflects
- * whether a byte is queued (or whether a failure is staged) so the manager's listen-loop
- * {@code hasData()} gating works.
+ * whether a byte is queued (or whether a failure is staged) so the manager's listen-loop {@code
+ * hasData()} gating works.
  *
- * <p>The queue holds bytes, not lines: the command reader takes a frame apart byte by byte (it
- * has to be able to hand the wire back to a transfer between two bytes), so a scripted frame is
- * queued the way it goes over the wire - the frame text plus its newline. XMODEM blocks and
- * command frames share that one queue, exactly like on a real line.
+ * <p>The queue holds bytes, not lines: the command reader takes a frame apart byte by byte (it has
+ * to be able to hand the wire back to a transfer between two bytes), so a scripted frame is queued
+ * the way it goes over the wire - the frame text plus its newline. XMODEM blocks and command frames
+ * share that one queue, exactly like on a real line.
  */
 class ScriptedSerialPortManager extends SerialPortManager {
     private final AtomicBoolean open = new AtomicBoolean(true);
@@ -49,8 +49,8 @@ class ScriptedSerialPortManager extends SerialPortManager {
     }
 
     /**
-     * Makes the read throw the same "Read timeout" IOException the real serial port throws when
-     * a peer stops responding, so read-timeout recovery paths can be exercised.
+     * Makes the read throw the same "Read timeout" IOException the real serial port throws when a
+     * peer stops responding, so read-timeout recovery paths can be exercised.
      */
     void causeReadTimeout() {
         readLineTimesOut = true;

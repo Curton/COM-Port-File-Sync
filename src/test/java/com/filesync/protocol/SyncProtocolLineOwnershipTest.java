@@ -39,10 +39,10 @@ import org.junit.jupiter.api.Timeout;
  * that opens the transfer.
  *
  * <p>And the wire can change hands without any transfer involved: a synchronous exchange that
- * starts while the listener is already parked mid-frame must take the command stream over
- * cleanly - the listener stops consuming, the bytes it already took survive in the shared
- * pending line, and the exchange assembles the whole frame. Two readers that keep racing for
- * bytes split the frame between their buffers and lose it to both.
+ * starts while the listener is already parked mid-frame must take the command stream over cleanly -
+ * the listener stops consuming, the bytes it already took survive in the shared pending line, and
+ * the exchange assembles the whole frame. Two readers that keep racing for bytes split the frame
+ * between their buffers and lose it to both.
  */
 class SyncProtocolLineOwnershipTest {
 
@@ -60,7 +60,8 @@ class SyncProtocolLineOwnershipTest {
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
-            Future<SyncProtocol.Message> commandReader = pool.submit(() -> protocol.receiveCommand());
+            Future<SyncProtocol.Message> commandReader =
+                    pool.submit(() -> protocol.receiveCommand());
             // The command reader has taken the stale byte and is waiting for the rest of its line.
             assertTrue(awaitConsumed(port, 1), "the command reader never took the stale byte");
 
@@ -70,7 +71,8 @@ class SyncProtocolLineOwnershipTest {
 
             // The transfer clears the line before it starts; the peer's answer and the block may
             // only arrive after that, or they would be cleared away again.
-            assertTrue(port.awaitCleared(10, TimeUnit.SECONDS), "the transfer never cleared the line");
+            assertTrue(
+                    port.awaitCleared(10, TimeUnit.SECONDS), "the transfer never cleared the line");
             port.feed(XModemTransfer.WINDOWED);
             port.feed(windowedBlock(payload));
 
@@ -98,7 +100,8 @@ class SyncProtocolLineOwnershipTest {
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
-            Future<SyncProtocol.Message> commandReader = pool.submit(() -> protocol.receiveCommand());
+            Future<SyncProtocol.Message> commandReader =
+                    pool.submit(() -> protocol.receiveCommand());
             assertTrue(awaitConsumed(port, 2), "the command reader never took the stale bytes");
 
             // Long enough to span several blocks, so a reader that steals a byte in the middle
@@ -110,7 +113,8 @@ class SyncProtocolLineOwnershipTest {
             Future<String> transfer =
                     pool.submit(() -> protocol.receiveSharedTextData(false, payload.length));
 
-            assertTrue(port.awaitCleared(10, TimeUnit.SECONDS), "the transfer never cleared the line");
+            assertTrue(
+                    port.awaitCleared(10, TimeUnit.SECONDS), "the transfer never cleared the line");
             port.feed(XModemTransfer.WINDOWED);
             port.feed(windowedBlocks(payload));
 
@@ -174,7 +178,9 @@ class SyncProtocolLineOwnershipTest {
             // waiting for the peer to start the payload.
             Thread.sleep(9_000);
             if (sender.isDone()) {
-                fail("the owner must read its acknowledgement, not time out on it: " + failureOf(sender));
+                fail(
+                        "the owner must read its acknowledgement, not time out on it: "
+                                + failureOf(sender));
             }
 
             // Hand the wire back: the passive reader may look at the line again, and it must
@@ -242,7 +248,8 @@ class SyncProtocolLineOwnershipTest {
     }
 
     /** Waits until the given number of bytes has been taken off the line. */
-    private static boolean awaitConsumed(SharedLinePort port, int count) throws InterruptedException {
+    private static boolean awaitConsumed(SharedLinePort port, int count)
+            throws InterruptedException {
         long deadline = System.currentTimeMillis() + 10_000;
         while (System.currentTimeMillis() < deadline) {
             if (port.consumed() >= count) {
@@ -332,7 +339,8 @@ class SyncProtocolLineOwnershipTest {
         }
 
         /** Waits until the written bytes contain the given text. */
-        boolean awaitWritten(String needle, long timeout, TimeUnit unit) throws InterruptedException {
+        boolean awaitWritten(String needle, long timeout, TimeUnit unit)
+                throws InterruptedException {
             long deadline = System.currentTimeMillis() + unit.toMillis(timeout);
             while (System.currentTimeMillis() < deadline) {
                 if (written.toString(StandardCharsets.UTF_8).contains(needle)) {
@@ -349,9 +357,8 @@ class SyncProtocolLineOwnershipTest {
         }
 
         /**
-         * A low baud rate keeps the inline limit of the shared-text path small, so the test
-         * text is large enough to reach the XMODEM path instead of riding inside a command
-         * frame.
+         * A low baud rate keeps the inline limit of the shared-text path small, so the test text is
+         * large enough to reach the XMODEM path instead of riding inside a command frame.
          */
         @Override
         public int getBaudRate() {

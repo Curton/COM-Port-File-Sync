@@ -250,12 +250,12 @@ class SyncProtocolXmodemContentTest {
     }
 
     /**
-     * A {@link SerialPortManager} stub with no real streams. The scripted frames are served byte
-     * by byte - the command reader takes a frame apart byte by byte - and once they are gone the
-     * read throws, which is what breaks the XMODEM handshake read; {@link #write(int)} is
-     * intentionally <em>not</em> overridden so the base implementation throws because no output
-     * stream exists (failing the receive-side handshake write). {@link #available()} always
-     * reports data so the read paths are entered immediately.
+     * A {@link SerialPortManager} stub with no real streams. The scripted frames are served byte by
+     * byte - the command reader takes a frame apart byte by byte - and once they are gone the read
+     * throws, which is what breaks the XMODEM handshake read; {@link #write(int)} is intentionally
+     * <em>not</em> overridden so the base implementation throws because no output stream exists
+     * (failing the receive-side handshake write). {@link #available()} always reports data so the
+     * read paths are entered immediately.
      */
     private static final class FailingXmodemSerialPort extends SerialPortManager {
         private final AtomicBoolean open = new AtomicBoolean(true);
