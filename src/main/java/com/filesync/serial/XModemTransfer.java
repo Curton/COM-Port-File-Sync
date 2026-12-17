@@ -57,9 +57,14 @@ public class XModemTransfer {
     // receiver drains block by block while the transport applies its own backpressure.
     private static final int DEFAULT_WINDOW_BLOCKS = 4;
     private static final int MAX_WINDOW_BLOCKS = 8;
-    // Trailer byte after an ACK/NAK that does not answer a data block (EOT and interleaved frames)
-    // in windowed mode. The value is never interpreted, only consumed to keep the framing aligned.
-    private static final byte WINDOW_ACK_FILLER = 0x00;
+
+    /**
+     * Windowed-mode answer to a control frame (EOT or an interleaved frame). Deliberately a single
+     * byte of its own: block acknowledgements keep the ACK/NAK + block-number shape, so this can
+     * never be mistaken for a cumulative block ACK that was already in flight when the frame went
+     * out (the old ACK + filler pair was byte-identical to one).
+     */
+    public static final byte WINDOW_FRAME_ACK = 0x0A;
 
     /**
      * Windowed receive: how long the receiver waits for the next block header before answering what
@@ -184,6 +189,14 @@ public class XModemTransfer {
     private int owedAck = -1;
 
     /**
+     * Windowed send: block responses consumed while waiting for an interleaved frame's answer. They
+     * are kept in wire order as {control, blockNumber} pairs so the next response-collection round
+     * can apply their cumulative coverage (or rejection) instead of losing the windows they
+     * acknowledged.
+     */
+    private final Deque<int[]> deferredBlockResponses = new ArrayDeque<>();
+
+    /**
      * Diagnostic: the block-header bytes this end rejected as garbage during the current receive.
      * Kept so the "too many errors" abort can name what was actually on the line - a bare retry
      * count says nothing about whether the noise was a stray handshake char, a leftover
@@ -287,6 +300,7 @@ public class XModemTransfer {
         // A transfer aborted right after a lone-'[' pushback must not leak its pushed-back byte
         // into the next transfer: this instance is reused across reconnects.
         pushedBackByte = -1;
+        deferredBlockResponses.clear();
         // The handshake decides the mode for this transfer; never inherit the previous session's.
         windowedMode = false;
         // Capture the port session this transfer runs on; loop heads abort when it changes.
@@ -552,6 +566,16 @@ public class XModemTransfer {
         SendWindow head = inFlight.peek();
         long deadline = head.roundStartedAt + TIMEOUT_MS;
         boolean rejecting = false;
+        // Block responses parsed while waiting for an interleaved frame's answer were ahead of
+        // everything still unread on the line: apply them first, in their original order.
+        while (head.outstanding > 0 && !deferredBlockResponses.isEmpty()) {
+            int[] deferred = deferredBlockResponses.poll();
+            if (deferred[0] == NAK) {
+                rejecting = true;
+            } else {
+                applyBlockAck(inFlight, deferred[1]);
+            }
+        }
         while (head.outstanding > 0) {
             long remaining = deadline - System.currentTimeMillis();
             if (remaining <= 0) {
@@ -587,24 +611,30 @@ public class XModemTransfer {
                 rejecting = true;
                 continue;
             }
-            // Cumulative: the number is the last block the receiver has contiguously stored, so
-            // every outstanding packet up to it — in any in-flight window — is done. A number
-            // behind a packet (the modular distance turns "behind" into a value >= 128) covers
-            // nothing, which is how a stale answer for an earlier window is ignored.
-            for (SendWindow window : inFlight) {
-                for (int i = 0; i < window.count; i++) {
-                    if (window.acknowledged[i]) {
-                        continue;
-                    }
-                    if (((number - window.blockNumbers[i]) & 0xFF) < 128) {
-                        window.acknowledged[i] = true;
-                        window.outstanding--;
-                        firstBlockAckSeen = true;
-                    }
+            applyBlockAck(inFlight, number);
+        }
+        return true;
+    }
+
+    /**
+     * Applies one cumulative block acknowledgement: the number is the last block the receiver has
+     * contiguously stored, so every outstanding packet up to it — in any in-flight window — is
+     * done. A number behind a packet (the modular distance turns "behind" into a value >= 128)
+     * covers nothing, which is how a stale answer for an earlier window is ignored.
+     */
+    private void applyBlockAck(Deque<SendWindow> inFlight, int number) {
+        for (SendWindow window : inFlight) {
+            for (int i = 0; i < window.count; i++) {
+                if (window.acknowledged[i]) {
+                    continue;
+                }
+                if (((number - window.blockNumbers[i]) & 0xFF) < 128) {
+                    window.acknowledged[i] = true;
+                    window.outstanding--;
+                    firstBlockAckSeen = true;
                 }
             }
         }
-        return true;
     }
 
     /**
@@ -812,7 +842,7 @@ public class XModemTransfer {
 
                 if (header == EOT) {
                     // End of transmission
-                    writeResponse(ACK, WINDOW_ACK_FILLER);
+                    writeControlFrameAck();
                     transferCompleted = true;
                     break;
                 }
@@ -844,7 +874,7 @@ public class XModemTransfer {
                         }
                         if (outcome == InterleavedFrameOutcome.HANDLED) {
                             unexpectedControlFrames = 0;
-                            writeResponse(ACK, WINDOW_ACK_FILLER);
+                            writeControlFrameAck();
                         } else {
                             if (outcome == InterleavedFrameOutcome.UNEXPECTED
                                     && ++unexpectedControlFrames >= MAX_UNEXPECTED_CONTROL_FRAMES) {
@@ -1185,9 +1215,12 @@ public class XModemTransfer {
                     int first = serialPort.read() & 0xFF;
                     // The sender echoes 'W' when it understood the offer; that byte is consumed
                     // here because it is not a block header. Anything else is the stream's first
-                    // real byte and is pushed back for the receive loop. Response framing itself
-                    // is decided per block from its header, so a lost echo cannot desync the ends.
-                    if (first != WINDOWED) {
+                    // real byte and is pushed back for the receive loop. Response framing is still
+                    // switched per block from its header, so a lost echo cannot desync the ends;
+                    // seeing the echo only settles the framing for a session with no blocks (EOT).
+                    if (first == WINDOWED) {
+                        windowedMode = true;
+                    } else {
                         pushedBackByte = first;
                     }
                     return true;
@@ -1204,9 +1237,9 @@ public class XModemTransfer {
     }
 
     /**
-     * Write one flow-control response. Windowed mode appends a block number (or a filler for
-     * responses that do not answer a data block) so the sender can map every acknowledgement to its
-     * block even after one acknowledgement is lost.
+     * Write one flow-control response to a data block. Windowed mode appends the block number so
+     * the sender can map every acknowledgement to its block even after one acknowledgement is lost.
+     * Control-frame answers (EOT, interleaved frames) use {@link #writeControlFrameAck()} instead.
      */
     private void writeResponse(byte control, int blockNumber) throws IOException {
         if (!windowedMode) {
@@ -1214,6 +1247,15 @@ public class XModemTransfer {
             return;
         }
         serialPort.write(new byte[] {control, (byte) (blockNumber & 0xFF)});
+    }
+
+    /**
+     * Write the answer to a control frame. Classic mode answers with the usual single ACK; windowed
+     * mode answers with {@link #WINDOW_FRAME_ACK}, which is distinct from the ACK + block-number
+     * framing of data-block acknowledgements and so cannot swallow one that was already in flight.
+     */
+    private void writeControlFrameAck() throws IOException {
+        serialPort.write(windowedMode ? WINDOW_FRAME_ACK : ACK);
     }
 
     /**
@@ -1285,9 +1327,44 @@ public class XModemTransfer {
         for (int retry = 0; retry < MAX_RETRIES; retry++) {
             assertTransferNotInterrupted();
             serialPort.write(EOT);
+            if (windowedMode) {
+                // Duplicate block acknowledgements from an earlier resend may still be on the
+                // line ahead of the EOT's answer: skip each ACK/NAK + number pair instead of
+                // treating its ACK byte as the EOT acknowledgement.
+                long deadline = System.currentTimeMillis() + TIMEOUT_MS;
+                while (true) {
+                    long remaining = deadline - System.currentTimeMillis();
+                    if (remaining <= 0) {
+                        break;
+                    }
+                    int response = readResponseByteConsumingFrames((int) remaining);
+                    if (response < 0) {
+                        break;
+                    }
+                    if (response == WINDOW_FRAME_ACK) {
+                        return true;
+                    }
+                    if (response == CAN) {
+                        cancelSignalled = true;
+                        return false;
+                    }
+                    if (response == ACK || response == NAK) {
+                        int number =
+                                readByteWithTimeout(
+                                        (int) Math.max(1, deadline - System.currentTimeMillis()));
+                        if (number < 0) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (response == C) {
+                        noteStraggler("the EOT ACK position");
+                    }
+                }
+                continue;
+            }
             int response = readResponseByteConsumingFrames(TIMEOUT_MS);
             if (response == ACK) {
-                consumeWindowedTrailer();
                 return true;
             }
             if (response == CAN) {
@@ -1302,24 +1379,15 @@ public class XModemTransfer {
     }
 
     /**
-     * Consume the framing byte that windowed mode appends to a response, so it cannot be read as a
-     * block header or control byte by the next phase. Bounded by a short timeout: the trailer is
-     * written right behind the ACK, so a miss means the peer is gone and the byte's absence is not
-     * the caller's problem.
-     */
-    private void consumeWindowedTrailer() throws IOException {
-        if (windowedMode) {
-            readByteWithTimeout(INTERLEAVE_ACK_TIMEOUT_MS);
-        }
-    }
-
-    /**
      * Send one framed control line in the gap between two data blocks and wait for the receiver's
-     * raw ACK. The receiver consumes the frame at the block-header position of its receive loop and
-     * ACKs it after handling, so the file session continues untouched. Retries resend the whole
-     * frame; duplicate delivery is harmless because interleaved payloads carry their own dedupe key
-     * (e.g. the shared-text timestamp). A CAN response aborts the send session the same way a
-     * cancel during a block wait does.
+     * answer. The receiver consumes the frame at the block-header position of its receive loop and
+     * acknowledges it after handling, so the file session continues untouched. In windowed mode the
+     * answer is {@link #WINDOW_FRAME_ACK}, distinct from the ACK/NAK + block-number framing; any
+     * block responses already on the line before it are deferred for the window collector instead
+     * of being mistaken for the frame's answer. Retries resend the whole frame; duplicate delivery
+     * is harmless because interleaved payloads carry their own dedupe key (e.g. the shared-text
+     * timestamp). A CAN response aborts the send session the same way a cancel during a block wait
+     * does.
      *
      * @return true if the frame was acknowledged, false after {@link #MAX_INTERLEAVE_RETRIES}
      *     unacknowledged attempts (the caller should let the file session continue)
@@ -1327,20 +1395,50 @@ public class XModemTransfer {
     public boolean sendInterleavedFrame(byte[] frame) throws IOException {
         for (int attempt = 0; attempt < MAX_INTERLEAVE_RETRIES; attempt++) {
             serialPort.write(frame);
-            int response = readResponseByteConsumingFrames(INTERLEAVE_ACK_TIMEOUT_MS);
-            if (response == ACK) {
-                consumeWindowedTrailer();
-                return true;
+            long deadline = System.currentTimeMillis() + INTERLEAVE_ACK_TIMEOUT_MS;
+            while (true) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    break;
+                }
+                int response = readResponseByteConsumingFrames((int) remaining);
+                if (response < 0) {
+                    break;
+                }
+                if (response == CAN) {
+                    cancelSignalled = true;
+                    throw new IOException("Transfer cancelled by receiver");
+                }
+                if (windowedMode) {
+                    if (response == WINDOW_FRAME_ACK) {
+                        return true;
+                    }
+                    if (response == ACK || response == NAK) {
+                        int number =
+                                readByteWithTimeout(
+                                        (int) Math.max(1, deadline - System.currentTimeMillis()));
+                        if (number < 0) {
+                            break;
+                        }
+                        deferredBlockResponses.add(new int[] {response, number});
+                        continue;
+                    }
+                    if (response == C) {
+                        noteStraggler("the interleave ACK position");
+                    }
+                    // Line noise or a stale control byte: keep waiting for the frame's answer
+                    // within this attempt's deadline.
+                    continue;
+                }
+                if (response == ACK) {
+                    return true;
+                }
+                if (response == C) {
+                    noteStraggler("the interleave ACK position");
+                }
+                // Classic NAK/unknown: retry the whole frame on the next attempt.
+                break;
             }
-            if (response == CAN) {
-                cancelSignalled = true;
-                throw new IOException("Transfer cancelled by receiver");
-            }
-            if (response == C) {
-                noteStraggler("the interleave ACK position");
-            }
-            // NAK, a 'C' past the straggler-skip bound, timeout, or a frame the receiver could
-            // not parse.
         }
         return false;
     }
@@ -1349,8 +1447,8 @@ public class XModemTransfer {
      * Read the rest of an interleaved frame line — the leading {@code "[["} was already consumed at
      * the block-header position — and classify the complete line.
      *
-     * <p>A classifier/handler failure is swallowed: this runs inside the receive loop, so letting it
-     * escape would skip the frame's ACK (making the sender retry or abandon the interleave) and
+     * <p>A classifier/handler failure is swallowed: this runs inside the receive loop, so letting
+     * it escape would skip the frame's ACK (making the sender retry or abandon the interleave) and
      * abort the file session. A bad interleaved frame must only ever cost the frame itself.
      *
      * @return the classifier's verdict, or {@code null} when the line is truncated or implausibly

@@ -1,5 +1,6 @@
 package com.filesync.serial;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -1452,6 +1453,113 @@ class XModemTransferTest {
 
     @Test
     @Timeout(20)
+    void windowedSendInterleavedFrameDoesNotSwallowTheInFlightWindowAck() throws IOException {
+        // Eight 4K blocks fill two windows. The receiver answers window one (ACK 4) and, because
+        // window two's blocks are already on the wire, its cumulative ACK (ACK 8) is the next
+        // response — before the answer to the interleaved frame (ACK 0) that follows the frame.
+        // A sender that reads ACK 8 as the frame's ACK and eats the trailing 8 as the framing
+        // trailer swallows the block ACK: window two then waits out the 10 s block timeout and is
+        // retransmitted, and the duplicate ACKs it draws leave bytes on the line.
+        byte[] payload = new byte[8 * 4096];
+        Arrays.fill(payload, (byte) 0x4C);
+        StagedSerialPortManager serialPort =
+                new StagedSerialPortManager(
+                        new byte[] {XModemTransfer.WINDOWED},
+                        List.of(
+                                new Stage(8, windowedAcks(4)),
+                                new Stage(
+                                        8,
+                                        join(
+                                                windowedAcks(8),
+                                                new byte[] {XModemTransfer.WINDOW_FRAME_ACK})),
+                                new Stage(8, windowedEotAck()),
+                                new Stage(13, join(windowedAcks(8, 8, 8, 8), windowedEotAck()))));
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+        AtomicInteger hookCalls = new AtomicInteger();
+        AtomicBoolean frameAcked = new AtomicBoolean();
+        transfer.setBlockBoundaryHook(
+                () -> {
+                    if (hookCalls.incrementAndGet() == 1) {
+                        frameAcked.set(transfer.sendInterleavedFrame(INTERLEAVE_FRAME));
+                        return frameAcked.get()
+                                ? XModemTransfer.InterleaveResult.SENT
+                                : XModemTransfer.InterleaveResult.FAILED;
+                    }
+                    return XModemTransfer.InterleaveResult.NOTHING_PENDING;
+                });
+
+        long started = System.currentTimeMillis();
+        boolean completed = transfer.send(payload);
+        long elapsed = System.currentTimeMillis() - started;
+        List<Integer> dataBlocks = new ArrayList<>();
+        for (byte[] write : serialPort.getWrites()) {
+            if (write.length > 4 && write[0] == XModemTransfer.STX4K_WINDOWED) {
+                dataBlocks.add(write[1] & 0xFF);
+            }
+        }
+        int leftover = serialPort.available();
+
+        assertTrue(completed);
+        assertAll(
+                () -> assertTrue(frameAcked.get(), "the interleaved frame must be acknowledged"),
+                () ->
+                        assertEquals(
+                                List.of(1, 2, 3, 4, 5, 6, 7, 8),
+                                dataBlocks,
+                                "window two must not be retransmitted after the interleaved frame"),
+                () ->
+                        assertEquals(
+                                0,
+                                leftover,
+                                "no response bytes may be left on the line for the next phase"),
+                () ->
+                        assertTrue(
+                                elapsed < 5000,
+                                "window two must not wait out the 10 s block timeout, took "
+                                        + elapsed
+                                        + " ms"));
+    }
+
+    @Test
+    @Timeout(20)
+    void windowedSendSkipsStaleBlockAcksBeforeTheEotAnswer() throws IOException {
+        // Duplicate acknowledgements from a resend can still sit in the stream when the last
+        // window is retired. Each ACK + number pair must be consumed as a block response, not
+        // mistaken for the EOT answer (which would leave bytes on the line for the next session).
+        byte[] payload = new byte[4 * 4096];
+        Arrays.fill(payload, (byte) 0x4D);
+        StagedSerialPortManager serialPort =
+                new StagedSerialPortManager(
+                        new byte[] {XModemTransfer.WINDOWED},
+                        List.of(
+                                new Stage(
+                                        4,
+                                        new byte[] {
+                                            XModemTransfer.ACK,
+                                            4,
+                                            XModemTransfer.ACK,
+                                            4,
+                                            XModemTransfer.ACK,
+                                            4,
+                                            XModemTransfer.WINDOW_FRAME_ACK
+                                        })));
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        assertTrue(transfer.send(payload));
+
+        assertEquals(
+                4,
+                blockNumbers(serialPort.getWrites()).size(),
+                "stale block ACKs belong to the retired window and must not trigger a resend");
+        assertEquals(
+                1,
+                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.EOT}),
+                "a stale block ACK must not be mistaken for the EOT answer");
+        assertEquals(0, serialPort.available(), "no response bytes may be left on the line");
+    }
+
+    @Test
+    @Timeout(20)
     void windowedSendIgnoresAStaleAnswerForAnAlreadyRetiredWindow() throws IOException {
         // A repeated answer naming block 4 arrives while window two is still in flight. Its number
         // is behind every block of that window, so it must cover nothing: treating it as coverage
@@ -1674,9 +1782,45 @@ class XModemTransferTest {
                 writes.get(1),
                 "one answer covers the window and names its last block");
         assertArrayEquals(
-                new byte[] {XModemTransfer.ACK, 0},
+                new byte[] {XModemTransfer.WINDOW_FRAME_ACK},
                 writes.get(2),
-                "the EOT acknowledgement carries the framing filler");
+                "the EOT acknowledgement uses the distinct control-frame byte");
+    }
+
+    @Test
+    @Timeout(20)
+    void windowedReceiveAnswersInterleavedFrameAndEotWithTheControlFrameByte() throws IOException {
+        byte[] first = blockOf(1);
+        byte[] second = blockOf(2);
+        byte[] third = blockOf(3);
+        byte[] fourth = blockOf(4);
+        ByteArrayOutputStream script = new ByteArrayOutputStream();
+        script.write(XModemTransfer.WINDOWED); // the sender's echo of our offer
+        appendPacket(script, XModemTransfer.SOH_WINDOWED, 1, first);
+        appendPacket(script, XModemTransfer.SOH_WINDOWED, 2, second);
+        appendPacket(script, XModemTransfer.SOH_WINDOWED, 3, third);
+        appendPacket(script, XModemTransfer.SOH_WINDOWED, 4, fourth);
+        script.writeBytes(INTERLEAVE_FRAME);
+        script.write(XModemTransfer.EOT);
+
+        RecordingTestSerialPortManager serialPort =
+                new RecordingTestSerialPortManager(script.toByteArray());
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        byte[] payload = transfer.receive(4 * 128);
+
+        assertArrayEquals(join(first, second, third, fourth), payload);
+        List<byte[]> writes = serialPort.getWrites();
+        assertEquals(4, writes.size(), "offer, window ACK, frame ACK, EOT ACK");
+        assertArrayEquals(new byte[] {XModemTransfer.ACK, 4}, writes.get(1));
+        assertArrayEquals(
+                new byte[] {XModemTransfer.WINDOW_FRAME_ACK},
+                writes.get(2),
+                "an interleaved frame is answered with the control-frame byte");
+        assertArrayEquals(
+                new byte[] {XModemTransfer.WINDOW_FRAME_ACK},
+                writes.get(3),
+                "EOT is answered with the control-frame byte");
     }
 
     @Test
@@ -1810,7 +1954,7 @@ class XModemTransferTest {
     }
 
     private static byte[] windowedEotAck() {
-        return new byte[] {XModemTransfer.ACK, 0};
+        return new byte[] {XModemTransfer.WINDOW_FRAME_ACK};
     }
 
     private static byte[] blockOf(int seed) {
