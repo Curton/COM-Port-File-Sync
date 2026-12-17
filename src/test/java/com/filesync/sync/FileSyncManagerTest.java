@@ -1908,6 +1908,31 @@ class FileSyncManagerTest {
         return BatchTransferSession.buildBatch(files, 65536);
     }
 
+    @Test
+    void incomingBatchData_whenSyncFolderNull_sendsErrorWithoutAck() throws Exception {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        try {
+            fsm.startListening("TEST");
+
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+            serial.feedLine("[[SYNC:BATCH_DATA:100]]");
+
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(l -> l.contains("[[SYNC:ERROR:")),
+                    Duration.ofSeconds(5));
+            assertTrue(
+                    serial.getWrittenLines().stream()
+                            .noneMatch(l -> l.contains("[[SYNC:ACK]]")),
+                    "BATCH_DATA with null syncFolder must not be acknowledged");
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
     private static void stopQuietly(FileSyncManager fsm) {
         try {
             fsm.disconnect(false);

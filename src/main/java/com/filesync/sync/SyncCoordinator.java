@@ -1155,12 +1155,12 @@ public class SyncCoordinator {
     public void handleIncomingBatchUnknownTotal(int expectedSize) throws IOException {
         File syncFolder = syncFolderSupplier.get();
         if (syncFolder == null) {
-            syncing.set(false);
-            onSyncIdle.run();
+            rejectMissingSyncFolder();
             return;
         }
         syncing.set(true);
         try {
+            protocol.sendAck();
             int[] failedCount = new int[1];
             BatchTransferSession.BatchProgressCallback callback =
                     (idx, total, relPath) -> {
@@ -1316,11 +1316,21 @@ public class SyncCoordinator {
         }
     }
 
+    private void rejectMissingSyncFolder() {
+        try {
+            protocol.sendError("Sync folder not configured");
+        } catch (IOException ignored) {
+            // The link is gone for another reason; liveness detection handles it.
+        } finally {
+            syncing.set(false);
+            onSyncIdle.run();
+        }
+    }
+
     public void handleIncomingFileData(SyncProtocol.Message msg) throws IOException {
         File syncFolder = syncFolderSupplier.get();
         if (syncFolder == null) {
-            syncing.set(false);
-            onSyncIdle.run();
+            rejectMissingSyncFolder();
             return;
         }
         receiveSingleFileTransfer(
@@ -1451,8 +1461,7 @@ public class SyncCoordinator {
     public void handleIncomingFileDelta(SyncProtocol.Message msg) throws IOException {
         File syncFolder = syncFolderSupplier.get();
         if (syncFolder == null) {
-            syncing.set(false);
-            onSyncIdle.run();
+            rejectMissingSyncFolder();
             return;
         }
         receiveSingleFileTransfer(
@@ -1494,8 +1503,7 @@ public class SyncCoordinator {
     public void handleIncomingFileAppend(SyncProtocol.Message msg) throws IOException {
         File syncFolder = syncFolderSupplier.get();
         if (syncFolder == null) {
-            syncing.set(false);
-            onSyncIdle.run();
+            rejectMissingSyncFolder();
             return;
         }
         receiveSingleFileTransfer(

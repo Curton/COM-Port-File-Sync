@@ -21,6 +21,7 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -57,6 +58,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 
 /** Unit tests for SyncCoordinator to improve code coverage. */
 class SyncCoordinatorTest {
@@ -1026,7 +1028,9 @@ class SyncCoordinatorTest {
 
         coordinator.handleIncomingBatchUnknownTotal(100);
 
-        verify(mockProtocol)
+        InOrder order = inOrder(mockProtocol);
+        order.verify(mockProtocol).sendAck();
+        order.verify(mockProtocol)
                 .receiveBatch(
                         anyInt(),
                         anyInt(),
@@ -1035,6 +1039,36 @@ class SyncCoordinatorTest {
                         isA(BatchTransferSession.WriteFailureHandler.class),
                         nullable(BatchTransferSession.EntryConfirmationListener.class));
         assertFalse(syncing.get());
+    }
+
+    @Test
+    void handleIncomingBatchUnknownTotal_whenSyncFolderNull_sendsErrorWithoutAck()
+            throws IOException {
+        SyncCoordinator coordinatorWithNullFolder =
+                new SyncCoordinator(
+                        mockProtocol,
+                        mockEventBus,
+                        () -> null,
+                        () -> false,
+                        () -> false,
+                        () -> true,
+                        () -> true,
+                        () -> true,
+                        () -> true,
+                        pendingWriteService,
+                        syncing,
+                        () -> syncIdleCalls.incrementAndGet(),
+                        () -> syncBoundaryCalls.incrementAndGet(),
+                        () -> heartbeatTouches.incrementAndGet());
+        syncing.set(true);
+
+        coordinatorWithNullFolder.handleIncomingBatchUnknownTotal(100);
+
+        verify(mockProtocol, never()).sendAck();
+        verify(mockProtocol).sendError("Sync folder not configured");
+        verify(mockProtocol, never()).receiveBatch(anyInt(), anyInt(), any(), any(), any(), any());
+        assertFalse(syncing.get());
+        assertEquals(1, syncIdleCalls.get());
     }
 
     // ========== Complex tests: handleIncomingFileData ==========
@@ -1119,9 +1153,71 @@ class SyncCoordinatorTest {
                         () -> syncBoundaryCalls.incrementAndGet(),
                         () -> heartbeatTouches.incrementAndGet());
         SyncProtocol.Message mockMsg = mock(SyncProtocol.Message.class);
+        syncing.set(true);
 
         coordinatorWithNullFolder.handleIncomingFileData(mockMsg);
 
+        verify(mockProtocol, never()).sendAck();
+        verify(mockProtocol).sendError("Sync folder not configured");
+        assertFalse(syncing.get());
+        assertEquals(1, syncIdleCalls.get());
+    }
+
+    @Test
+    void handleIncomingFileDelta_whenSyncFolderNull_sendsErrorWithoutAck() throws IOException {
+        SyncCoordinator coordinatorWithNullFolder =
+                new SyncCoordinator(
+                        mockProtocol,
+                        mockEventBus,
+                        () -> null,
+                        () -> false,
+                        () -> false,
+                        () -> true,
+                        () -> true,
+                        () -> true,
+                        () -> true,
+                        pendingWriteService,
+                        syncing,
+                        () -> syncIdleCalls.incrementAndGet(),
+                        () -> syncBoundaryCalls.incrementAndGet(),
+                        () -> heartbeatTouches.incrementAndGet());
+        SyncProtocol.Message mockMsg = mock(SyncProtocol.Message.class);
+        syncing.set(true);
+
+        coordinatorWithNullFolder.handleIncomingFileDelta(mockMsg);
+
+        verify(mockProtocol, never()).sendAck();
+        verify(mockProtocol).sendError("Sync folder not configured");
+        assertFalse(syncing.get());
+        assertEquals(1, syncIdleCalls.get());
+    }
+
+    @Test
+    void handleIncomingFileAppend_whenSyncFolderNull_sendsErrorWithoutAck() throws IOException {
+        SyncCoordinator coordinatorWithNullFolder =
+                new SyncCoordinator(
+                        mockProtocol,
+                        mockEventBus,
+                        () -> null,
+                        () -> false,
+                        () -> false,
+                        () -> true,
+                        () -> true,
+                        () -> true,
+                        () -> true,
+                        pendingWriteService,
+                        syncing,
+                        () -> syncIdleCalls.incrementAndGet(),
+                        () -> syncBoundaryCalls.incrementAndGet(),
+                        () -> heartbeatTouches.incrementAndGet());
+        SyncProtocol.Message mockMsg = mock(SyncProtocol.Message.class);
+        syncing.set(true);
+
+        coordinatorWithNullFolder.handleIncomingFileAppend(mockMsg);
+
+        verify(mockProtocol, never()).sendAck();
+        verify(mockProtocol).sendError("Sync folder not configured");
+        assertFalse(syncing.get());
         assertEquals(1, syncIdleCalls.get());
     }
 

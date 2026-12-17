@@ -1353,7 +1353,6 @@ public class FileSyncManager {
             case SyncProtocol.CMD_WRITE_FAILURES -> syncCoordinator.handleWriteFailures(msg);
             case SyncProtocol.CMD_BATCH_DATA -> {
                 int expectedSize = msg.getParamAsInt(0);
-                protocol.sendAck();
                 try {
                     syncCoordinator.handleIncomingBatchUnknownTotal(expectedSize);
                 } catch (TransferCancelledException e) {
