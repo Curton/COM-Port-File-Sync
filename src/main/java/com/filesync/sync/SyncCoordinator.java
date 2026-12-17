@@ -202,7 +202,26 @@ public class SyncCoordinator {
      */
     static long MANIFEST_WAIT_IDLE_MS = 30_000;
 
-    /** Receiver's heartbeat cadence while generating its manifest (well inside the idle bound). */
+    /**
+     * Hard cap of the sender's wait for receiver block signatures: computing signatures across
+     * large files or many candidates can exceed the 30 s default command timeout, and the
+     * receiver's generating heartbeats keep this wait alive (see {@link #handleDeltaSigRequest});
+     * this cap only guards against a peer that stays chatty but never delivers.
+     */
+    static final long DELTA_SIG_WAIT_TOTAL_MS = 600_000;
+
+    /**
+     * Idle bound for the delta-signature wait: the receiver sends heartbeats every {@link
+     * #GENERATING_HEARTBEAT_INTERVAL_MS} while hashing, so this much silence means the peer died
+     * mid-computation. Package-private and non-final so tests can shrink the grace window;
+     * production always runs the 30 s default.
+     */
+    static long DELTA_SIG_WAIT_IDLE_MS = 30_000;
+
+    /**
+     * Receiver's heartbeat cadence while generating a manifest or delta signatures (well inside the
+     * idle bound).
+     */
     static final long GENERATING_HEARTBEAT_INTERVAL_MS = 5_000;
 
     /**
@@ -288,6 +307,21 @@ public class SyncCoordinator {
         return message != null
                 && (message.contains("Read timeout")
                         || message.contains("Timeout waiting for command"));
+    }
+
+    /**
+     * Whether a failed {@link SyncProtocol#requestDeltaSignatures} call reflects a clean remote
+     * protocol rejection ({@code CMD_ERROR} or {@code CMD_BASE_STALE}), meaning the receiver has
+     * already exited {@link #handleDeltaSigRequest} and returned to its listener loop so falling
+     * back to full transfer on the same wire is safe. Any timeout or transport-level I/O failure is
+     * treated as unsafe because the receiver may be dead or still computing and about to emit
+     * {@code CMD_DELTA_SIG_DATA}.
+     */
+    static boolean isRecoverableSignatureExchangeError(IOException e) {
+        String message = e.getMessage();
+        return message != null
+                && (message.startsWith("Remote error:")
+                        || message.startsWith("Remote rejected the transfer base"));
     }
 
     public boolean isSyncing() {
@@ -1058,22 +1092,7 @@ public class SyncCoordinator {
             // the sender's idle-bounded manifest wait (waitForCommand(..., MANIFEST_WAIT_IDLE_MS))
             // then treats continued silence as a dead peer instead of blocking the full cap, and a
             // large tree that takes minutes no longer looks like a hang on the sender side.
-            ScheduledFuture<?> generatingHeartbeat =
-                    executor != null
-                            ? executor.scheduleWithFixedDelay(
-                                    () -> {
-                                        try {
-                                            protocol.sendHeartbeat();
-                                        } catch (IOException ignored) {
-                                            // Link failures surface through their own channels;
-                                            // keep generating so one missed beat cannot abort the
-                                            // manifest exchange.
-                                        }
-                                    },
-                                    GENERATING_HEARTBEAT_INTERVAL_MS / 2,
-                                    GENERATING_HEARTBEAT_INTERVAL_MS,
-                                    TimeUnit.MILLISECONDS)
-                            : null;
+            ScheduledFuture<?> generatingHeartbeat = startGeneratingHeartbeat();
             FileChangeDetector.FileManifest manifest;
             try {
                 manifest =
@@ -1279,12 +1298,7 @@ public class SyncCoordinator {
                     protocol.sendAck();
                     resolveSafe(syncFolder, relativePath);
                     protocol.receiveFile(
-                            syncFolder,
-                            relativePath,
-                            size,
-                            compressed,
-                            lastModified,
-                            manifestMd5);
+                            syncFolder, relativePath, size, compressed, lastModified, manifestMd5);
                     eventBus.post(new SyncEvent.LogEvent("File received: " + relativePath));
                     return relativePath;
                 });
@@ -1306,45 +1320,58 @@ public class SyncCoordinator {
         try {
             List<FileSignatures> entries = new ArrayList<>();
             int encodedBytes = 0;
-            for (String path : paths) {
-                try {
-                    File file = resolveSafe(syncFolder, path);
-                    if (!file.exists() || !file.isFile()) {
-                        continue;
-                    }
-                    long fileSize = file.length();
-                    int blockSize = SignatureUtil.chooseBlockSize(fileSize);
-                    long blockCount = fileSize / blockSize;
-                    if (blockCount > MAX_DELTA_SIGNATURE_BLOCKS_PER_FILE) {
+            // Signature computation runs on the listener thread, so keep sending heartbeats from
+            // the scheduler meanwhile. The sender's idle-bounded wait
+            // (waitForCommand(CMD_DELTA_SIG_DATA, DELTA_SIG_WAIT_IDLE_MS)) stays alive across slow
+            // multi-file hashing and still fails within DELTA_SIG_WAIT_IDLE_MS if this peer dies.
+            ScheduledFuture<?> generatingHeartbeat = startGeneratingHeartbeat();
+            try {
+                for (String path : paths) {
+                    try {
+                        File file = resolveSafe(syncFolder, path);
+                        if (!file.exists() || !file.isFile()) {
+                            continue;
+                        }
+                        long fileSize = file.length();
+                        int blockSize = SignatureUtil.chooseBlockSize(fileSize);
+                        long blockCount = fileSize / blockSize;
+                        if (blockCount > MAX_DELTA_SIGNATURE_BLOCKS_PER_FILE) {
+                            eventBus.post(
+                                    new SyncEvent.LogEvent(
+                                            "Skipping signature for "
+                                                    + path
+                                                    + ": file too large for delta signatures ("
+                                                    + blockCount
+                                                    + " blocks, limit "
+                                                    + MAX_DELTA_SIGNATURE_BLOCKS_PER_FILE
+                                                    + ")"));
+                            continue;
+                        }
+                        FileSignatures sigs = SignatureUtil.compute(path, file);
+                        int encodedLength = sigs.encodedLength();
+                        if (encodedBytes + encodedLength > MAX_DELTA_SIGNATURE_ENCODED_BYTES) {
+                            eventBus.post(
+                                    new SyncEvent.LogEvent(
+                                            "Skipping signature for "
+                                                    + path
+                                                    + ": signature response size limit exceeded"));
+                            continue;
+                        }
+                        entries.add(sigs);
+                        encodedBytes += encodedLength;
+                    } catch (IOException | RuntimeException e) {
+                        // Skip unreadable files; sender falls back to full transfer. Runtime errors
+                        // are caught per file so one bad path cannot kill the listener thread.
                         eventBus.post(
                                 new SyncEvent.LogEvent(
-                                        "Skipping signature for "
-                                                + path
-                                                + ": file too large for delta signatures ("
-                                                + blockCount
-                                                + " blocks, limit "
-                                                + MAX_DELTA_SIGNATURE_BLOCKS_PER_FILE
-                                                + ")"));
-                        continue;
+                                        "Skipping signature for " + path + ": " + e.getMessage()));
                     }
-                    FileSignatures sigs = SignatureUtil.compute(path, file);
-                    int encodedLength = sigs.encodedLength();
-                    if (encodedBytes + encodedLength > MAX_DELTA_SIGNATURE_ENCODED_BYTES) {
-                        eventBus.post(
-                                new SyncEvent.LogEvent(
-                                        "Skipping signature for "
-                                                + path
-                                                + ": signature response size limit exceeded"));
-                        continue;
-                    }
-                    entries.add(sigs);
-                    encodedBytes += encodedLength;
-                } catch (IOException | RuntimeException e) {
-                    // Skip unreadable files; sender falls back to full transfer. Runtime errors
-                    // are caught per file so one bad path cannot kill the listener thread.
-                    eventBus.post(
-                            new SyncEvent.LogEvent(
-                                    "Skipping signature for " + path + ": " + e.getMessage()));
+                }
+            } finally {
+                // Stop before sendDeltaSignatures enters its command/XMODEM exchange: command
+                // frames must never be interleaved with raw transfer bytes.
+                if (generatingHeartbeat != null) {
+                    generatingHeartbeat.cancel(false);
                 }
             }
             eventBus.post(
@@ -1352,9 +1379,28 @@ public class SyncCoordinator {
                             "Sending block signatures for " + entries.size() + " file(s)..."));
             protocol.sendDeltaSignatures(new SignatureSet(entries));
         } finally {
+            touchHeartbeat();
             syncing.set(false);
             onSyncIdle.run();
         }
+    }
+
+    private ScheduledFuture<?> startGeneratingHeartbeat() {
+        if (executor == null) {
+            return null;
+        }
+        return executor.scheduleWithFixedDelay(
+                () -> {
+                    try {
+                        protocol.sendHeartbeat();
+                    } catch (IOException ignored) {
+                        // Link failures surface through their own channels; keep working so one
+                        // missed beat cannot abort the exchange.
+                    }
+                },
+                GENERATING_HEARTBEAT_INTERVAL_MS / 2,
+                GENERATING_HEARTBEAT_INTERVAL_MS,
+                TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -2423,7 +2469,20 @@ public class SyncCoordinator {
                                             + candidatePaths.size()
                                             + " file(s)..."));
                     try {
-                        SignatureSet fetched = protocol.requestDeltaSignatures(candidatePaths);
+                        SignatureSet fetched;
+                        synchronized (exchangeWindowLock) {
+                            int savedTimeout = protocol.getTimeout();
+                            protocol.setTimeout((int) DELTA_SIG_WAIT_TOTAL_MS);
+                            protocolExchangeGate.accept(true);
+                            try {
+                                fetched =
+                                        protocol.requestDeltaSignatures(
+                                                candidatePaths, DELTA_SIG_WAIT_IDLE_MS);
+                            } finally {
+                                protocolExchangeGate.accept(false);
+                                protocol.setTimeout(savedTimeout);
+                            }
+                        }
                         for (String path : candidatePaths) {
                             FileSignatures sigs = fetched.get(path);
                             FileChangeDetector.FileInfo remote = syncPlan.getRemoteFileInfo(path);
@@ -2449,9 +2508,17 @@ public class SyncCoordinator {
                             // A local cancel interrupted the exchange; exit as cancelled.
                             exitSyncIfCancelled(session);
                         }
-                        // The exchange failed (timeout, IO error, session torn down). Cached
-                        // signatures (if any) are still usable; every candidate without one
-                        // falls back to full transfer via the per-file null check.
+                        if (!isRecoverableSignatureExchangeError(e)) {
+                            // Timeout or wire-level I/O failure: the peer may be dead or still
+                            // computing signatures and about to emit CMD_DELTA_SIG_DATA + wait for
+                            // ACK. Falling back to full transfer on the same wire would desync
+                            // both sides (mutual frame stashing), so abort the session cleanly.
+                            signatureCache.flush();
+                            throw e;
+                        }
+                        // Clean remote rejection (CMD_ERROR / CMD_BASE_STALE): the receiver has
+                        // already returned to its listener loop, so falling back to full transfer
+                        // for candidates without cached signatures is safe.
                         eventBus.post(
                                 new SyncEvent.LogEvent(
                                         "Signature exchange failed ("

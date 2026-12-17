@@ -1263,9 +1263,8 @@ class FileSyncManagerTest {
 
     /**
      * Regression: a recoverable receiver-side rejection of a delta (e.g. MD5 mismatch against a
-     * stale base) sends {@code CMD_BASE_STALE} and logs an error, but must keep the listen loop
-     * and connection alive instead of escalating to a communication failure and tearing down the
-     * link.
+     * stale base) sends {@code CMD_BASE_STALE} and logs an error, but must keep the listen loop and
+     * connection alive instead of escalating to a communication failure and tearing down the link.
      */
     @Test
     void incomingDeltaMd5Mismatch_sendsBaseStaleAndKeepsConnectionAlive() throws Exception {
@@ -1342,9 +1341,9 @@ class FileSyncManagerTest {
     }
 
     /**
-     * Regression: a recoverable receiver-side rejection of an append (e.g. drifted base size)
-     * must keep the connection alive and report the path in {@code CMD_WRITE_FAILURES} when the
-     * session completes.
+     * Regression: a recoverable receiver-side rejection of an append (e.g. drifted base size) must
+     * keep the connection alive and report the path in {@code CMD_WRITE_FAILURES} when the session
+     * completes.
      */
     @Test
     void incomingAppendBaseDrift_keepsConnectionAliveAndReportsWriteFailure() throws Exception {
@@ -1386,15 +1385,17 @@ class FileSyncManagerTest {
 
             assertTrue(fsm.isRunning(), "Listen loop must stay running after append base drift");
             assertTrue(
-                    fsm.isConnectionAlive(),
-                    "Connection must stay alive after append base drift");
+                    fsm.isConnectionAlive(), "Connection must stay alive after append base drift");
             assertEquals("hello", Files.readString(log.toPath(), StandardCharsets.UTF_8));
 
             serial.feedLine("[[SYNC:SYNC_COMPLETE]]");
             waitUntil(
                     () ->
                             serial.getWrittenLines().stream()
-                                    .anyMatch(l -> l.contains("WRITE_FAILURES") && l.contains("app.log")),
+                                    .anyMatch(
+                                            l ->
+                                                    l.contains("WRITE_FAILURES")
+                                                            && l.contains("app.log")),
                     Duration.ofSeconds(5));
             assertTrue(fsm.isConnectionAlive());
         } finally {
@@ -1422,8 +1423,7 @@ class FileSyncManagerTest {
             // Announce a file and leave the transfer without data: the receive is parked mid-file.
             serial.feedLine("[[SYNC:FILE_DATA:incoming.bin:500:false:0]]");
             waitUntil(
-                    () -> serial.getWrittenLines().contains("[[SYNC:ACK]]"),
-                    Duration.ofSeconds(5));
+                    () -> serial.getWrittenLines().contains("[[SYNC:ACK]]"), Duration.ofSeconds(5));
             waitUntil(fsm::isTransferBusy, Duration.ofSeconds(5));
             int clearsBeforeCancel = serial.getClearCalls();
 
@@ -1563,6 +1563,108 @@ class FileSyncManagerTest {
                     "Connection must stay alive after a read timeout with the port still open");
         } finally {
             stopQuietly(fsm);
+        }
+    }
+
+    /**
+     * Regression: a silent peer during delta signature exchange must fail within
+     * DELTA_SIG_WAIT_IDLE_MS, tear down the connection, and NOT fall back to sending
+     * CMD_BATCH_DATA/CMD_FILE_DATA into a potentially desynchronized wire.
+     */
+    @Test
+    void deltaSignatureRequest_silentPeer_failsWithinIdleBoundWithoutFallingBack()
+            throws Exception {
+        long productionIdleMs = SyncCoordinator.DELTA_SIG_WAIT_IDLE_MS;
+        SyncCoordinator.DELTA_SIG_WAIT_IDLE_MS = 300;
+        try {
+            File folder = tempDir.resolve("delta-sig-timeout").toFile();
+            folder.mkdirs();
+            byte[] payload = new byte[16 * 1024];
+            for (int i = 0; i < payload.length; i++) {
+                payload[i] = (byte) (i * 31);
+            }
+            File localFile = new File(folder, "big.bin");
+            Files.write(localFile.toPath(), payload);
+
+            ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+            FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+            fsm.setSyncFolder(folder);
+            List<SyncEvent> events = new CopyOnWriteArrayList<>();
+            fsm.getEventBus().register(events::add);
+            try {
+                fsm.startListening("TEST");
+
+                serial.feedLine("[[SYNC:HEARTBEAT]]");
+                waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+                serial.feedLine("[[SYNC:ROLE_NEGOTIATE:1:1]]");
+                waitUntil(
+                        () ->
+                                events.stream()
+                                        .anyMatch(
+                                                e ->
+                                                        e instanceof SyncEvent.LogEvent le
+                                                                && le.getMessage()
+                                                                        .startsWith(
+                                                                                "Role negotiated:")),
+                        Duration.ofSeconds(5));
+
+                // Once DELTA_SIG_REQ goes out, simulate a silent peer (read timeouts only).
+                Thread feeder =
+                        new Thread(
+                                () -> {
+                                    waitUntil(
+                                            () ->
+                                                    serial.getWrittenLines().stream()
+                                                            .anyMatch(
+                                                                    l ->
+                                                                            l.contains(
+                                                                                    "DELTA_SIG_REQ")),
+                                            Duration.ofSeconds(5));
+                                    serial.causeReadTimeout();
+                                },
+                                "fsm-test-delta-sig-timeout-feeder");
+                feeder.start();
+
+                FileChangeDetector.FileInfo localInfo =
+                        new FileChangeDetector.FileInfo(
+                                "big.bin", payload.length, localFile.lastModified(), "local-md5");
+                SyncPreviewPlan plan =
+                        new SyncPreviewPlan(
+                                List.of(localInfo),
+                                List.of(),
+                                List.of(),
+                                List.of(),
+                                payload.length,
+                                false,
+                                List.of(),
+                                java.util.Set.of("big.bin"));
+                fsm.initiateSync(plan);
+
+                waitUntil(
+                        () ->
+                                events.stream()
+                                        .anyMatch(
+                                                e ->
+                                                        e instanceof SyncEvent.ErrorEvent ee
+                                                                && ee.getMessage()
+                                                                        .contains(
+                                                                                "DELTA_SIG_DATA")),
+                        Duration.ofSeconds(5));
+                feeder.join(5_000);
+                assertFalse(feeder.isAlive(), "Feeder thread should have completed");
+
+                waitUntil(() -> !fsm.isConnectionAlive(), Duration.ofSeconds(5));
+                assertTrue(
+                        serial.getWrittenLines().stream()
+                                .noneMatch(
+                                        l -> l.contains("BATCH_DATA") || l.contains("FILE_DATA")),
+                        "Sender must not fall back to full transfer after DELTA_SIG_DATA timeout: "
+                                + serial.getWrittenLines());
+            } finally {
+                stopQuietly(fsm);
+            }
+        } finally {
+            SyncCoordinator.DELTA_SIG_WAIT_IDLE_MS = productionIdleMs;
         }
     }
 

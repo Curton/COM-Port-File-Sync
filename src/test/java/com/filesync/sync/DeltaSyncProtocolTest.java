@@ -247,6 +247,73 @@ class DeltaSyncProtocolTest {
     }
 
     @Test
+    void requestDeltaSignatures_withIdleBound_heartbeatsKeepWaitAlive() throws Exception {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        SignatureSet set = sampleSet();
+        byte[] compressed = CompressionUtil.compress(set.toBytes());
+        assertTrue(compressed.length <= 128, "compressed set should fit one block");
+
+        SyncProtocol protocol = new SyncProtocol(serial);
+        protocol.setTimeout(5_000);
+
+        // Feed heartbeats faster than maxIdleMs (300 ms) for longer than maxIdleMs total (~450 ms)
+        // before sending DELTA_SIG_DATA, verifying that receiver heartbeats keep the wait alive.
+        Thread feeder =
+                new Thread(
+                        () -> {
+                            try {
+                                Thread.sleep(150);
+                                serial.feedLine("[[SYNC:HEARTBEAT]]");
+                                Thread.sleep(150);
+                                serial.feedLine("[[SYNC:HEARTBEAT]]");
+                                Thread.sleep(150);
+                                serial.feedLine(
+                                        "[[SYNC:DELTA_SIG_DATA:" + compressed.length + "]]");
+                                serial.feedBytes(
+                                        ScriptedSerialPortManager.buildSohFrame(compressed));
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                            }
+                        });
+        feeder.start();
+
+        SignatureSet received = protocol.requestDeltaSignatures(List.of("a.bin"), 300);
+        feeder.join(5_000);
+        assertFalse(feeder.isAlive());
+        assertEquals(1, received.size());
+        assertEquals("a.bin", received.get("a.bin").getPath());
+        assertTrue(
+                serial.getWrittenLines().stream().anyMatch(l -> l.contains("HEARTBEAT_ACK")),
+                "sender should answer receiver heartbeats while waiting");
+    }
+
+    @Test
+    void requestDeltaSignatures_withIdleBound_silentPeerTimesOutWithinIdleWindow()
+            throws IOException {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        serial.causeReadTimeout();
+        SyncProtocol protocol = new SyncProtocol(serial);
+        protocol.setTimeout(5_000);
+
+        long start = System.currentTimeMillis();
+        IOException thrown =
+                assertThrows(
+                        IOException.class,
+                        () -> protocol.requestDeltaSignatures(List.of("a.bin"), 250));
+        long elapsed = System.currentTimeMillis() - start;
+
+        assertTrue(
+                thrown.getMessage().contains("Timeout waiting for command: DELTA_SIG_DATA"),
+                "unexpected message: " + thrown.getMessage());
+        assertTrue(
+                thrown.getMessage().contains("peer silent"),
+                "idle timeout should report silent peer: " + thrown.getMessage());
+        assertTrue(
+                elapsed < 2_500,
+                "idle bound should abort well before the 5 s overall timeout, took " + elapsed);
+    }
+
+    @Test
     void sendFileDelta_commandPhaseFailure_retriesThreeTimesWithoutCancel() throws IOException {
         ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
         // No ACK is fed, so every waitForCommand(CMD_ACK) times out -> command/ACK-phase failure,

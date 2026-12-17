@@ -179,8 +179,8 @@ public class SyncProtocol {
 
     /**
      * Upper bound for the command reader's wait while an XMODEM session owns the line. The wait
-     * itself is not bounded by the command timeout - a long transfer must not make the reader
-     * give up - but a session that never clears its flag must not park the reader forever.
+     * itself is not bounded by the command timeout - a long transfer must not make the reader give
+     * up - but a session that never clears its flag must not park the reader forever.
      */
     private static final long XMODEM_LINE_WAIT_CAP_MS = 10 * 60 * 1000;
 
@@ -362,9 +362,9 @@ public class SyncProtocol {
     /**
      * Receive and parse a command message.
      *
-     * <p>The reader polls the port instead of blocking in one long read, and it yields the line
-     * to an XMODEM session that owns it (see {@link #readCommandFrame}). Returns null when the
-     * line turned out not to carry a command frame.
+     * <p>The reader polls the port instead of blocking in one long read, and it yields the line to
+     * an XMODEM session that owns it (see {@link #readCommandFrame}). Returns null when the line
+     * turned out not to carry a command frame.
      */
     public Message receiveCommand() throws IOException {
         return readCommandFrame(timeoutMs);
@@ -388,21 +388,21 @@ public class SyncProtocol {
      * Reads one command line and parses it.
      *
      * <p>The reader polls the port byte by byte instead of blocking in a single read, and it
-     * re-checks the line ownership before every byte. Two owners can take the wire away: an
-     * XMODEM session (every byte on the line belongs to that transfer - the block header, the
-     * block number and the payload are consumed in order, so a single byte taken by the command
-     * reader turns the whole transfer into a run of "unexpected header" NAKs until it aborts)
-     * and a synchronous exchange on another thread (the listener loop and a waitForCommand that
-     * race for the same frame split it between their two buffers, and the frame is lost to both
-     * - the response arrives, both readers take pieces of it, and the newline lands in whichever
-     * buffer cannot parse it). The checks therefore have to happen between two bytes, not only
-     * between two reads - a reader already blocked inside a line read cannot be preempted.
+     * re-checks the line ownership before every byte. Two owners can take the wire away: an XMODEM
+     * session (every byte on the line belongs to that transfer - the block header, the block number
+     * and the payload are consumed in order, so a single byte taken by the command reader turns the
+     * whole transfer into a run of "unexpected header" NAKs until it aborts) and a synchronous
+     * exchange on another thread (the listener loop and a waitForCommand that race for the same
+     * frame split it between their two buffers, and the frame is lost to both - the response
+     * arrives, both readers take pieces of it, and the newline lands in whichever buffer cannot
+     * parse it). The checks therefore have to happen between two bytes, not only between two reads
+     * - a reader already blocked inside a line read cannot be preempted.
      *
-     * <p>The line being assembled lives in the shared pending-line buffer, so a reader that
-     * yields mid-frame leaves its partial line behind for the owner to finish: the frame is
-     * delivered whole, to exactly one reader. The line itself is still read to its newline, so a
-     * frame split across several reads arrives intact and a frame preceded by garbage on the
-     * same line is still recovered by {@link #parseMessage} (the last complete frame wins).
+     * <p>The line being assembled lives in the shared pending-line buffer, so a reader that yields
+     * mid-frame leaves its partial line behind for the owner to finish: the frame is delivered
+     * whole, to exactly one reader. The line itself is still read to its newline, so a frame split
+     * across several reads arrives intact and a frame preceded by garbage on the same line is still
+     * recovered by {@link #parseMessage} (the last complete frame wins).
      *
      * @return the parsed message, or null when the line turned out not to be a command frame or
      *     when another thread's synchronous exchange owns the command stream
@@ -467,9 +467,9 @@ public class SyncProtocol {
     /**
      * True when the wire belongs to an XMODEM session that this thread does not own.
      *
-     * <p>The owner of a synchronous exchange is exempt: the shared-text path announces its
-     * command and waits for the peer's acknowledgement while the XMODEM flag is already set,
-     * and that acknowledgement is a command frame rather than block data.
+     * <p>The owner of a synchronous exchange is exempt: the shared-text path announces its command
+     * and waits for the peer's acknowledgement while the XMODEM flag is already set, and that
+     * acknowledgement is a command frame rather than block data.
      */
     private boolean mustYieldWire() {
         if (!xmodemInProgress.get()) {
@@ -479,10 +479,9 @@ public class SyncProtocol {
     }
 
     /**
-     * True when a synchronous exchange on another thread owns the command stream. The listener
-     * loop and a synchronous wait both poll the same port; without this rule they race for each
-     * byte of the frame both want, split it between their buffers, and the frame is lost to
-     * both.
+     * True when a synchronous exchange on another thread owns the command stream. The listener loop
+     * and a synchronous wait both poll the same port; without this rule they race for each byte of
+     * the frame both want, split it between their buffers, and the frame is lost to both.
      */
     private boolean mustYieldCommandLine() {
         Thread owner = commandLineOwner.get();
@@ -491,11 +490,10 @@ public class SyncProtocol {
 
     /**
      * Marks the calling thread as the owner of the command line for the duration of a synchronous
-     * exchange. Only the owner may read command frames while an XMODEM session holds the wire,
-     * and readers on other threads yield the command stream to it. The claim happens under the
-     * handover lock so it is atomic with the byte take: once the claim is visible, no other
-     * reader can pass its ownership check and take a byte - a frame cannot be split by a claim
-     * landing mid-take.
+     * exchange. Only the owner may read command frames while an XMODEM session holds the wire, and
+     * readers on other threads yield the command stream to it. The claim happens under the handover
+     * lock so it is atomic with the byte take: once the claim is visible, no other reader can pass
+     * its ownership check and take a byte - a frame cannot be split by a claim landing mid-take.
      */
     private void claimCommandLine() {
         lineHandover.lock();
@@ -507,8 +505,8 @@ public class SyncProtocol {
     }
 
     /**
-     * Releases the command line. The compare-and-set keeps a late release from clearing a
-     * claim that another exchange has taken in the meantime.
+     * Releases the command line. The compare-and-set keeps a late release from clearing a claim
+     * that another exchange has taken in the meantime.
      */
     private void releaseCommandLine() {
         lineHandover.lock();
@@ -520,12 +518,12 @@ public class SyncProtocol {
     }
 
     /**
-     * Claims the wire for an XMODEM session. The handover lock makes the claim atomic with
-     * respect to the command reader: no byte can be taken by the reader in the gap between its
-     * ownership check and its read. A half-read line parked in the pending buffer dies here too:
-     * its remaining bytes arrive as block data and are consumed by the session, so the line can
-     * never complete - keeping the prefix would only glue stale bytes onto the first frame read
-     * after the session.
+     * Claims the wire for an XMODEM session. The handover lock makes the claim atomic with respect
+     * to the command reader: no byte can be taken by the reader in the gap between its ownership
+     * check and its read. A half-read line parked in the pending buffer dies here too: its
+     * remaining bytes arrive as block data and are consumed by the session, so the line can never
+     * complete - keeping the prefix would only glue stale bytes onto the first frame read after the
+     * session.
      */
     private void beginXmodemSession() {
         lineHandover.lock();
@@ -557,22 +555,22 @@ public class SyncProtocol {
     private static final int TAKE_NEWLINE = -3;
 
     /**
-     * Takes one byte for the command reader and appends it to the shared pending line. The port
-     * is polled rather than read blocking, so the caller can re-check the ownership flags
-     * between two bytes; a byte that is not there yet is reported as {@link #TAKE_NOTHING}
-     * instead of as an error.
+     * Takes one byte for the command reader and appends it to the shared pending line. The port is
+     * polled rather than read blocking, so the caller can re-check the ownership flags between two
+     * bytes; a byte that is not there yet is reported as {@link #TAKE_NOTHING} instead of as an
+     * error.
      *
      * <p>The ownership check, the read, the append and - on the newline - the line handoff all
      * happen under the handover lock, in one critical section. That closes both races a
-     * check-then-take sequence would leave open: a session or exchange that claims the wire
-     * cannot lose against a reader that has already passed its check, and two readers can never
-     * interleave their appends out of wire order or both parse the same line - the newline
-     * snapshot-and-reset is atomic with the byte take, so the completed line goes to exactly
-     * the reader that took its newline.
+     * check-then-take sequence would leave open: a session or exchange that claims the wire cannot
+     * lose against a reader that has already passed its check, and two readers can never interleave
+     * their appends out of wire order or both parse the same line - the newline snapshot-and-reset
+     * is atomic with the byte take, so the completed line goes to exactly the reader that took its
+     * newline.
      *
-     * <p>A port that cannot deliver bytes at all - closed, or open without a stream - fails
-     * right here instead of being waited out: the old line reader failed the same way, and a
-     * reader that polls a broken port only delays the session teardown by its whole timeout.
+     * <p>A port that cannot deliver bytes at all - closed, or open without a stream - fails right
+     * here instead of being waited out: the old line reader failed the same way, and a reader that
+     * polls a broken port only delays the session teardown by its whole timeout.
      *
      * @param completedLine receives the finished line's bytes when the outcome is {@link
      *     #TAKE_NEWLINE}; the caller owns the array from then on
@@ -767,12 +765,24 @@ public class SyncProtocol {
      * them. Returns an empty set if {@code paths} is empty (no round-trip performed).
      */
     public SignatureSet requestDeltaSignatures(List<String> paths) throws IOException {
+        return requestDeltaSignatures(paths, 0);
+    }
+
+    /**
+     * Sender side: request block signatures from the receiver for the given candidate paths, then
+     * wait for the receiver to announce and transfer the {@link SignatureSet} payload with an
+     * optional idle liveness bound ({@code maxIdleMs}). When {@code maxIdleMs > 0}, the wait throws
+     * once no frame of any kind (including the receiver's generating heartbeats) arrives for {@code
+     * maxIdleMs}, in addition to the overall {@link #timeoutMs} deadline.
+     */
+    public SignatureSet requestDeltaSignatures(List<String> paths, long maxIdleMs)
+            throws IOException {
         if (paths == null || paths.isEmpty()) {
             return SignatureSet.empty();
         }
         sendCommand(CMD_DELTA_SIG_REQ, paths.toArray(new String[0]));
 
-        Message msg = waitForCommand(CMD_DELTA_SIG_DATA);
+        Message msg = waitForCommand(CMD_DELTA_SIG_DATA, maxIdleMs);
         sendAck();
         // waitForCommand never returns null (it throws on timeout), so only the empty-params
         // case falls back to -1.
@@ -2433,9 +2443,9 @@ public class SyncProtocol {
 
     /**
      * Drain any buffered serial input; used to resync the stream after an aborted transfer. The
-     * half-read line parked in the shared pending buffer goes with it - it belongs to the
-     * abandoned exchange, and a fresh reader must not inherit its bytes. Both happen under the
-     * handover lock so a concurrent reader cannot slip a byte between the two clears.
+     * half-read line parked in the shared pending buffer goes with it - it belongs to the abandoned
+     * exchange, and a fresh reader must not inherit its bytes. Both happen under the handover lock
+     * so a concurrent reader cannot slip a byte between the two clears.
      */
     public void clearInputBuffer() throws IOException {
         lineHandover.lock();
@@ -3220,9 +3230,9 @@ public class SyncProtocol {
     /**
      * Set the awaiting-command flag. Used by callers that perform synchronous serial reads via bare
      * {@link #receiveCommand()} loops (rather than {@link #waitForCommand}) so the listener loop
-     * pauses for the duration of their exchange. Claiming the command line for the calling
-     * thread is part of the contract: those loops are synchronous exchanges too, and without the
-     * claim the listener loop would keep racing them for the response bytes.
+     * pauses for the duration of their exchange. Claiming the command line for the calling thread
+     * is part of the contract: those loops are synchronous exchanges too, and without the claim the
+     * listener loop would keep racing them for the response bytes.
      */
     public void setAwaitingCommand(boolean value) {
         awaitingCommand.set(value);

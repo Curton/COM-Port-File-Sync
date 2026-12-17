@@ -41,6 +41,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
@@ -280,7 +283,9 @@ class DeltaSyncCoordinatorTest {
         when(msg.getParamAsBoolean(2)).thenReturn(false);
         when(msg.getParams())
                 .thenReturn(new String[] {"big.bin", "50", "false", "100", "1024", "abc"});
-        doThrow(new TransferRejectedException("Delta reconstruction verification failed for big.bin"))
+        doThrow(
+                        new TransferRejectedException(
+                                "Delta reconstruction verification failed for big.bin"))
                 .when(mockProtocol)
                 .receiveFileDelta(
                         any(File.class),
@@ -365,7 +370,7 @@ class DeltaSyncCoordinatorTest {
         SignatureSet sigs =
                 new SignatureSet(List.of(SignatureUtil.compute("big.bin", base, blockSize)));
         when(mockProtocol.getTimeout()).thenReturn(30000);
-        when(mockProtocol.requestDeltaSignatures(anyList())).thenReturn(sigs);
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong())).thenReturn(sigs);
         when(mockProtocol.sendFileDelta(
                         anyString(),
                         any(),
@@ -379,7 +384,8 @@ class DeltaSyncCoordinatorTest {
         coordinator.setExecutor(null);
         coordinator.startSyncWithPlan(planFor("big.bin", source.length));
 
-        verify(mockProtocol).requestDeltaSignatures(anyList());
+        verify(mockProtocol)
+                .requestDeltaSignatures(anyList(), eq(SyncCoordinator.DELTA_SIG_WAIT_IDLE_MS));
         verify(mockProtocol)
                 .sendFileDelta(
                         anyString(),
@@ -415,7 +421,7 @@ class DeltaSyncCoordinatorTest {
                                         sigBytes,
                                         SignatureUtil.chooseBlockSize(fileBytes.length))));
         when(mockProtocol.getTimeout()).thenReturn(30000);
-        when(mockProtocol.requestDeltaSignatures(anyList())).thenReturn(sigs);
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong())).thenReturn(sigs);
         when(mockProtocol.sendBatch(
                         anyList(),
                         anyInt(),
@@ -436,7 +442,7 @@ class DeltaSyncCoordinatorTest {
         coordinator.setExecutor(null);
         coordinator.startSyncWithPlan(planFor(path, fileBytes.length));
 
-        verify(mockProtocol).requestDeltaSignatures(anyList());
+        verify(mockProtocol).requestDeltaSignatures(anyList(), anyLong());
         verify(mockProtocol, never())
                 .sendFileDelta(
                         anyString(),
@@ -477,7 +483,8 @@ class DeltaSyncCoordinatorTest {
 
         // Receiver returned no signature for the path -> candidate must fall back to full transfer.
         when(mockProtocol.getTimeout()).thenReturn(30000);
-        when(mockProtocol.requestDeltaSignatures(anyList())).thenReturn(SignatureSet.empty());
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong()))
+                .thenReturn(SignatureSet.empty());
         when(mockProtocol.sendBatch(
                         anyList(),
                         anyInt(),
@@ -520,7 +527,7 @@ class DeltaSyncCoordinatorTest {
                                         data,
                                         SignatureUtil.chooseBlockSize(data.length))));
         when(mockProtocol.getTimeout()).thenReturn(30000);
-        when(mockProtocol.requestDeltaSignatures(anyList())).thenReturn(sigs);
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong())).thenReturn(sigs);
         when(mockProtocol.sendFileDelta(
                         anyString(),
                         any(),
@@ -538,7 +545,7 @@ class DeltaSyncCoordinatorTest {
 
         // Second sync against the same receiver state: no signature exchange, cached signatures.
         coordinator.startSyncWithPlan(plan);
-        verify(mockProtocol, times(1)).requestDeltaSignatures(anyList());
+        verify(mockProtocol, times(1)).requestDeltaSignatures(anyList(), anyLong());
         verify(mockProtocol, times(2))
                 .sendFileDelta(
                         anyString(),
@@ -550,15 +557,16 @@ class DeltaSyncCoordinatorTest {
     }
 
     @Test
-    void performSync_signatureExchangeFailure_fallsBackToBatchWithoutAborting() throws IOException {
+    void performSync_signatureExchangeRemoteError_fallsBackToBatchWithoutAborting()
+            throws IOException {
         byte[] data = randomBytes(10 * 1024, 1);
         Files.write(tempDir.resolve("big.bin"), data);
 
-        // Simulate a signature exchange that never completes: the peer does not answer the
-        // request (timeout/IO error), so every candidate falls back to a full batch transfer.
+        // A clean remote CMD_ERROR means the receiver has already exited handleDeltaSigRequest
+        // and returned to its listener loop, so falling back to full batch transfer is safe.
         when(mockProtocol.getTimeout()).thenReturn(30000);
-        when(mockProtocol.requestDeltaSignatures(anyList()))
-                .thenThrow(new IOException("timed out waiting for DELTA_SIG_DATA"));
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong()))
+                .thenThrow(new IOException("Remote error: Sync folder not configured"));
         when(mockProtocol.sendBatch(
                         anyList(),
                         anyInt(),
@@ -586,6 +594,46 @@ class DeltaSyncCoordinatorTest {
                         any(File.class));
         // A sync-complete marker must still be emitted so the run finishes normally.
         verify(mockProtocol).sendSyncComplete();
+    }
+
+    @Test
+    void performSync_signatureExchangeTimeout_abortsWithoutFallingBackToBatch() throws IOException {
+        byte[] data = randomBytes(10 * 1024, 1);
+        Files.write(tempDir.resolve("big.bin"), data);
+
+        // A timeout leaves the wire state uncertain (peer may be dead or still hashing and about
+        // to emit CMD_DELTA_SIG_DATA + wait for ACK). The sender must abort the sync rather than
+        // falling back to CMD_BATCH_DATA on the same wire and desynchronizing both sides.
+        when(mockProtocol.getTimeout()).thenReturn(30000);
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong()))
+                .thenThrow(
+                        new IOException(
+                                "Timeout waiting for command: DELTA_SIG_DATA (peer silent for 30000"
+                                        + " ms)"));
+
+        List<String> commFailures = new ArrayList<>();
+        SyncCoordinator coordinator = createCoordinator();
+        coordinator.setCommunicationFailureReporter(commFailures::add);
+        coordinator.setExecutor(null);
+        coordinator.startSyncWithPlan(planFor("big.bin", data.length));
+
+        verify(mockProtocol).setTimeout((int) SyncCoordinator.DELTA_SIG_WAIT_TOTAL_MS);
+        verify(mockProtocol).setTimeout(30000);
+        verify(mockProtocol, never())
+                .sendBatch(
+                        anyList(),
+                        anyInt(),
+                        isA(BatchTransferSession.BatchProgressCallback.class),
+                        any(File.class));
+        verify(mockProtocol, never()).sendSyncComplete();
+        assertEquals(1, commFailures.size(), "read timeout should report link failure");
+        assertTrue(
+                postedEvents.stream()
+                        .anyMatch(
+                                e ->
+                                        e instanceof SyncEvent.ErrorEvent ee
+                                                && ee.getMessage().contains("DELTA_SIG_DATA")),
+                "sync failure should be posted as an ErrorEvent");
     }
 
     // ========== sender: append-only fast path ==========
@@ -657,7 +705,7 @@ class DeltaSyncCoordinatorTest {
                         anyString(),
                         nullable(String.class));
         assertArrayEquals(tail, tailCaptor.getValue(), "only the appended tail may be sent");
-        verify(mockProtocol, never()).requestDeltaSignatures(anyList());
+        verify(mockProtocol, never()).requestDeltaSignatures(anyList(), anyLong());
         verify(mockProtocol, never())
                 .sendFileDelta(
                         anyString(),
@@ -715,7 +763,8 @@ class DeltaSyncCoordinatorTest {
         }
 
         when(mockProtocol.getTimeout()).thenReturn(30000);
-        when(mockProtocol.requestDeltaSignatures(anyList())).thenReturn(SignatureSet.empty());
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong()))
+                .thenReturn(SignatureSet.empty());
         when(mockProtocol.sendBatch(
                         anyList(),
                         anyInt(),
@@ -737,7 +786,7 @@ class DeltaSyncCoordinatorTest {
                         anyLong(),
                         anyString(),
                         nullable(String.class));
-        verify(mockProtocol).requestDeltaSignatures(anyList());
+        verify(mockProtocol).requestDeltaSignatures(anyList(), anyLong());
         verify(mockProtocol)
                 .sendBatch(
                         anyList(),
@@ -894,7 +943,8 @@ class DeltaSyncCoordinatorTest {
                             }
                             return false;
                         });
-        when(mockProtocol.requestDeltaSignatures(anyList())).thenReturn(SignatureSet.empty());
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong()))
+                .thenReturn(SignatureSet.empty());
         when(mockProtocol.sendBatch(
                         anyList(),
                         anyInt(),
@@ -948,7 +998,8 @@ class DeltaSyncCoordinatorTest {
                                 paths ->
                                         paths.size() == 1
                                                 && paths.contains("b.log")
-                                                && !paths.contains("a.log")));
+                                                && !paths.contains("a.log")),
+                        anyLong());
         verify(mockProtocol)
                 .sendBatch(
                         anyList(),
@@ -982,7 +1033,7 @@ class DeltaSyncCoordinatorTest {
 
         when(mockProtocol.getTimeout()).thenReturn(30000);
         SyncCoordinator coordinator = createCoordinator();
-        when(mockProtocol.requestDeltaSignatures(anyList()))
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong()))
                 .thenAnswer(
                         inv -> {
                             // Simulate the notification arriving inside the exchange's wait,
@@ -1125,10 +1176,7 @@ class DeltaSyncCoordinatorTest {
         when(msg.getParamAsInt(1)).thenReturn(50);
         when(msg.getParamAsBoolean(2)).thenReturn(false);
         when(msg.getParams())
-                .thenReturn(
-                        new String[] {
-                            "app.log", "50", "false", "100", "600", "650", "abc"
-                        });
+                .thenReturn(new String[] {"app.log", "50", "false", "100", "600", "650", "abc"});
         doThrow(new TransferRejectedException("Cannot apply append: receiver file size drifted"))
                 .when(mockProtocol)
                 .receiveFileAppend(
@@ -1327,7 +1375,7 @@ class DeltaSyncCoordinatorTest {
         SignatureSet others =
                 new SignatureSet(List.of(SignatureUtil.compute("other.bin", data, 64)));
         when(mockProtocol.getTimeout()).thenReturn(30000);
-        when(mockProtocol.requestDeltaSignatures(anyList())).thenReturn(others);
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong())).thenReturn(others);
         when(mockProtocol.sendBatch(
                         anyList(),
                         anyInt(),
@@ -1361,7 +1409,7 @@ class DeltaSyncCoordinatorTest {
         byte[] data = randomBytes(10 * 1024, 1);
         SignatureSet sigs = new SignatureSet(List.of(SignatureUtil.compute("ghost.bin", data, 64)));
         when(mockProtocol.getTimeout()).thenReturn(30000);
-        when(mockProtocol.requestDeltaSignatures(anyList())).thenReturn(sigs);
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong())).thenReturn(sigs);
         when(mockProtocol.sendBatch(
                         anyList(),
                         anyInt(),
@@ -1402,7 +1450,7 @@ class DeltaSyncCoordinatorTest {
                                         data,
                                         SignatureUtil.chooseBlockSize(data.length))));
         when(mockProtocol.getTimeout()).thenReturn(30000);
-        when(mockProtocol.requestDeltaSignatures(anyList())).thenReturn(sigs);
+        when(mockProtocol.requestDeltaSignatures(anyList(), anyLong())).thenReturn(sigs);
         // sendFileDelta reports the delta was compressed -> covers the "(compressed)" log branch.
         when(mockProtocol.sendFileDelta(
                         anyString(),
@@ -1431,5 +1479,51 @@ class DeltaSyncCoordinatorTest {
                         .map(e -> ((SyncEvent.LogEvent) e).getMessage())
                         .anyMatch(s -> s.contains("compressed") && s.contains("big.bin")),
                 "a compressed delta sync should be logged");
+    }
+
+    @Test
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    void handleDeltaSigRequest_schedulesHeartbeatAndCancelsBeforeSendingData() throws IOException {
+        Files.write(tempDir.resolve("big.bin"), randomBytes(16 * 1024, 11));
+
+        ScheduledExecutorService mockExecutor = mock(ScheduledExecutorService.class);
+        ScheduledFuture heartbeatFuture = mock(ScheduledFuture.class);
+        AtomicBoolean cancelledBeforeSend = new AtomicBoolean(false);
+        when(mockExecutor.scheduleWithFixedDelay(
+                        any(Runnable.class),
+                        eq(SyncCoordinator.GENERATING_HEARTBEAT_INTERVAL_MS / 2),
+                        eq(SyncCoordinator.GENERATING_HEARTBEAT_INTERVAL_MS),
+                        eq(TimeUnit.MILLISECONDS)))
+                .thenAnswer(
+                        inv -> {
+                            // Invoke the scheduled heartbeat task once to verify it sends a beat.
+                            Runnable task = inv.getArgument(0);
+                            task.run();
+                            return heartbeatFuture;
+                        });
+        when(heartbeatFuture.cancel(false))
+                .thenAnswer(
+                        inv -> {
+                            cancelledBeforeSend.set(true);
+                            return true;
+                        });
+        doAnswer(
+                        inv -> {
+                            assertTrue(
+                                    cancelledBeforeSend.get(),
+                                    "generating heartbeat must be cancelled before"
+                                            + " sendDeltaSignatures enters XMODEM");
+                            return null;
+                        })
+                .when(mockProtocol)
+                .sendDeltaSignatures(any(SignatureSet.class));
+
+        SyncCoordinator coordinator = createCoordinator();
+        coordinator.setExecutor(mockExecutor);
+        coordinator.handleDeltaSigRequest(List.of("big.bin"));
+
+        verify(mockProtocol).sendHeartbeat();
+        verify(heartbeatFuture).cancel(false);
+        verify(mockProtocol).sendDeltaSignatures(any(SignatureSet.class));
     }
 }
