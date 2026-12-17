@@ -337,6 +337,43 @@ class DeltaSyncCoordinatorTest {
                 IOException.class, () -> createCoordinator().handleIncomingFileDelta(msg));
     }
 
+    @Test
+    void handleIncomingFileDelta_invalidPathRejectsBeforeAck() throws IOException {
+        SyncProtocol.Message msg = mock(SyncProtocol.Message.class);
+        when(msg.getParam(0)).thenReturn("../escape.bin");
+        when(msg.getParamAsInt(1)).thenReturn(50);
+        when(msg.getParamAsBoolean(2)).thenReturn(false);
+        when(msg.getParams())
+                .thenReturn(
+                        new String[] {
+                            "../escape.bin", "50", "false", "100", "1024", "abc", "def"
+                        });
+
+        SyncCoordinator coordinator = createCoordinator();
+        coordinator.handleIncomingFileDelta(msg);
+
+        verify(mockProtocol, never()).sendAck();
+        verify(mockProtocol).sendError(anyString());
+        verify(mockProtocol, never())
+                .receiveFileDelta(
+                        any(File.class),
+                        anyString(),
+                        anyInt(),
+                        anyBoolean(),
+                        anyLong(),
+                        anyLong(),
+                        nullable(String.class),
+                        nullable(String.class));
+        verify(pendingWriteService, never()).markWritten(anyString());
+        assertFalse(coordinator.isSyncing(), "syncing flag must clear after rejected path");
+        verify(mockEventBus)
+                .post(
+                        argThat(
+                                e ->
+                                        e instanceof SyncEvent.ErrorEvent err
+                                                && err.getMessage().contains("Invalid path rejected")));
+    }
+
     // ========== sender: performSync delta decision ==========
 
     private SyncPreviewPlan planFor(String path, long size) {
@@ -1202,6 +1239,44 @@ class DeltaSyncCoordinatorTest {
                                 e ->
                                         e instanceof SyncEvent.ErrorEvent err
                                                 && err.getMessage().contains("size drifted")));
+    }
+
+    @Test
+    void handleIncomingFileAppend_invalidPathRejectsBeforeAck() throws IOException {
+        SyncProtocol.Message msg = mock(SyncProtocol.Message.class);
+        when(msg.getParam(0)).thenReturn("../escape.log");
+        when(msg.getParamAsInt(1)).thenReturn(50);
+        when(msg.getParamAsBoolean(2)).thenReturn(false);
+        when(msg.getParams())
+                .thenReturn(
+                        new String[] {
+                            "../escape.log", "50", "false", "100", "600", "650", "abc", "def"
+                        });
+
+        SyncCoordinator coordinator = createCoordinator();
+        coordinator.handleIncomingFileAppend(msg);
+
+        verify(mockProtocol, never()).sendAck();
+        verify(mockProtocol).sendError(anyString());
+        verify(mockProtocol, never())
+                .receiveFileAppend(
+                        any(File.class),
+                        anyString(),
+                        anyInt(),
+                        anyBoolean(),
+                        anyLong(),
+                        anyLong(),
+                        anyLong(),
+                        nullable(String.class),
+                        nullable(String.class));
+        verify(pendingWriteService, never()).markWritten(anyString());
+        assertFalse(coordinator.isSyncing(), "syncing flag must clear after rejected path");
+        verify(mockEventBus)
+                .post(
+                        argThat(
+                                e ->
+                                        e instanceof SyncEvent.ErrorEvent err
+                                                && err.getMessage().contains("Invalid path rejected")));
     }
 
     // ========== selectDeltaCandidates branches ==========

@@ -1293,6 +1293,29 @@ public class SyncCoordinator {
         }
     }
 
+    /**
+     * Validate a peer-supplied relative path before acknowledging a single-file receive command.
+     * Must run before {@code protocol.sendAck()}: once the sender sees the ACK it enters the
+     * XMODEM handshake and would otherwise wait {@code HANDSHAKE_TIMEOUT_MS} for a 'C'/'W' that
+     * never comes. An invalid path is rejected explicitly with CMD_ERROR (so the sender's
+     * {@code waitForCommand(CMD_ACK)} fails immediately instead of timing out) and raised as
+     * {@link TransferRejectedException} so the receive skeleton keeps the session alive instead
+     * of escalating to a communication failure.
+     */
+    private void validateIncomingPath(File syncFolder, String relativePath) throws IOException {
+        try {
+            resolveSafe(syncFolder, relativePath);
+        } catch (IOException e) {
+            try {
+                protocol.sendError("Invalid path rejected");
+            } catch (IOException ignored) {
+                // The link is gone for another reason; liveness detection handles it.
+            }
+            throw new TransferRejectedException(
+                    "Invalid path rejected: " + relativePath, e);
+        }
+    }
+
     public void handleIncomingFileData(SyncProtocol.Message msg) throws IOException {
         File syncFolder = syncFolderSupplier.get();
         if (syncFolder == null) {
@@ -1309,9 +1332,9 @@ public class SyncCoordinator {
                     long lastModified = msg.getParams().length > 3 ? msg.getParamAsLong(3) : 0L;
                     String manifestMd5 = msg.getParams().length > 4 ? msg.getParam(4) : null;
 
+                    validateIncomingPath(syncFolder, relativePath);
                     eventBus.post(new SyncEvent.LogEvent("Receiving file: " + relativePath));
                     protocol.sendAck();
-                    resolveSafe(syncFolder, relativePath);
                     protocol.receiveFile(
                             syncFolder, relativePath, size, compressed, lastModified, manifestMd5);
                     eventBus.post(new SyncEvent.LogEvent("File received: " + relativePath));
@@ -1443,9 +1466,9 @@ public class SyncCoordinator {
                     String sourceMd5 = msg.getParams().length > 5 ? msg.getParam(5) : null;
                     String manifestMd5 = msg.getParams().length > 6 ? msg.getParam(6) : null;
 
+                    validateIncomingPath(syncFolder, relativePath);
                     eventBus.post(new SyncEvent.LogEvent("Receiving delta: " + relativePath));
                     protocol.sendAck();
-                    resolveSafe(syncFolder, relativePath);
                     protocol.receiveFileDelta(
                             syncFolder,
                             relativePath,
@@ -1487,9 +1510,9 @@ public class SyncCoordinator {
                     String finalMd5 = msg.getParams().length > 6 ? msg.getParam(6) : null;
                     String manifestMd5 = msg.getParams().length > 7 ? msg.getParam(7) : null;
 
+                    validateIncomingPath(syncFolder, relativePath);
                     eventBus.post(new SyncEvent.LogEvent("Receiving append: " + relativePath));
                     protocol.sendAck();
-                    resolveSafe(syncFolder, relativePath);
                     protocol.receiveFileAppend(
                             syncFolder,
                             relativePath,
