@@ -607,17 +607,19 @@ class SyncCoordinatorTest {
     }
 
     @Test
-    void handleRmdir_deletesRecursively() throws IOException {
+    void handleRmdir_skipsNonEmptyDirectory() throws IOException {
         SyncCoordinator coordinator =
                 createCoordinator(() -> true, () -> true, () -> true, null, null, null);
         Path parentDir = tempDir.resolve("parentDir");
         Files.createDirectories(parentDir);
-        Files.writeString(parentDir.resolve("file.txt"), "content");
+        Path file = parentDir.resolve("file.txt");
+        Files.writeString(file, "content");
         String relativePath = "parentDir";
 
         coordinator.handleRmdir(relativePath);
 
-        assertFalse(Files.exists(parentDir));
+        assertTrue(Files.exists(parentDir));
+        assertTrue(Files.exists(file));
     }
 
     // ========== resolveSafe: path traversal ==========

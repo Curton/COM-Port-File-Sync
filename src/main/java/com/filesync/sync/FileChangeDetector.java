@@ -409,15 +409,19 @@ public class FileChangeDetector {
                             return FileVisitResult.CONTINUE;
                         }
 
-                        // Skip Windows hidden directories when generating manifest
+                        String relativePath = toRelativePath(basePath, dir);
+
+                        // Skip Windows hidden directories when generating manifest. Mark the parent
+                        // as non-empty on every skip branch so a directory holding only hidden or
+                        // ignored subdirectories is never reported in emptyDirectories.
                         if (isHidden(attrs)) {
+                            markParentHasChild(relativePath, dirHasChildren);
                             return FileVisitResult.SKIP_SUBTREE;
                         }
 
-                        String relativePath = toRelativePath(basePath, dir);
-
                         // Skip .gitignore directories when respectGitignore is enabled
                         if (parser != null && parser.isIgnored(relativePath, true)) {
+                            markParentHasChild(relativePath, dirHasChildren);
                             return FileVisitResult.SKIP_SUBTREE;
                         }
 
@@ -426,6 +430,7 @@ public class FileChangeDetector {
                         // transferring into a tree this side deliberately ignores.
                         if (filesyncIgnore.isIgnored(relativePath, true)) {
                             ignoredDirectories.add(relativePath);
+                            markParentHasChild(relativePath, dirHasChildren);
                             return FileVisitResult.SKIP_SUBTREE;
                         }
 
@@ -444,37 +449,44 @@ public class FileChangeDetector {
                         // APIs so their manifest metadata keeps describing the target.
                         boolean regularFile = attrs.isRegularFile();
                         boolean hidden = regularFile ? isHidden(attrs) : isWindowsHidden(file);
+                        String relativePath = toRelativePath(basePath, file);
 
-                        // Skip Windows hidden files when generating manifest
+                        // Skip Windows hidden files when generating manifest. Mark the parent as
+                        // non-empty on every skip branch below so a directory holding only hidden,
+                        // ignored, or staging entries is never reported in emptyDirectories.
                         if (hidden) {
+                            markParentHasChild(relativePath, dirHasChildren);
                             return FileVisitResult.CONTINUE;
                         }
-
-                        String relativePath = toRelativePath(basePath, file);
 
                         // Skip large-transfer staging files (partial disk-write); they are
                         // protocol state, not user content
                         if (isPartialStagePath(relativePath)) {
+                            markParentHasChild(relativePath, dirHasChildren);
                             return FileVisitResult.CONTINUE;
                         }
 
                         // Skip a case-sensitivity probe the delete of which a scanner refused
                         if (isCaseProbePath(relativePath)) {
+                            markParentHasChild(relativePath, dirHasChildren);
                             return FileVisitResult.CONTINUE;
                         }
 
                         // Skip .gitignore files themselves when respectGitignore is enabled
                         if (parser != null && relativePath.endsWith(".gitignore")) {
+                            markParentHasChild(relativePath, dirHasChildren);
                             return FileVisitResult.CONTINUE;
                         }
 
                         // The root .filesyncignore never travels: it is per-side local config
                         if (relativePath.equals(GitignoreParser.FILESYNC_IGNORE_FILENAME)) {
+                            markParentHasChild(relativePath, dirHasChildren);
                             return FileVisitResult.CONTINUE;
                         }
 
                         // Check if file should be ignored based on .gitignore
                         if (parser != null && parser.isIgnored(relativePath, false)) {
+                            markParentHasChild(relativePath, dirHasChildren);
                             return FileVisitResult.CONTINUE;
                         }
 
@@ -482,6 +494,7 @@ public class FileChangeDetector {
                         // .filesyncignore
                         if (filesyncIgnore.isIgnored(relativePath, false)) {
                             ignoredFiles.add(relativePath);
+                            markParentHasChild(relativePath, dirHasChildren);
                             return FileVisitResult.CONTINUE;
                         }
 
@@ -1018,8 +1031,10 @@ public class FileChangeDetector {
             // this check the difference between the rename and a recursive delete of the files
             // the sender is putting there.
             if (!directoryExistsInManifest(dir, source, caseInsensitive)) {
-                if (senderIgnored.test(dir)) {
-                    // The sender's ignore list owns this directory; keep the receiver's copy
+                if (senderIgnored.test(dir)
+                        || directoryHasIgnoredEntries(dir, target, caseInsensitive)) {
+                    // Either the sender's ignore list owns this directory or the receiver's own
+                    // ignore list protects entries inside it; keep the receiver's copy.
                     continue;
                 }
                 // Directory exists in target but not in source - should be deleted
@@ -1481,6 +1496,29 @@ public class FileChangeDetector {
             }
         }
         for (String path : manifest.getEmptyDirectories()) {
+            String resolved = resolveForComparison(path, caseInsensitive);
+            if (resolved.equals(resolvedDir) || resolved.startsWith(resolvedChildPrefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code manifest} records any ignored file or directory at or beneath {@code dir}.
+     * Guards strict-mode directory deletion against removing a receiver directory whose contents
+     * were hidden by the receiver's own {@code .filesyncignore}.
+     */
+    private static boolean directoryHasIgnoredEntries(
+            String dir, FileManifest manifest, boolean caseInsensitive) {
+        String resolvedDir = resolveForComparison(dir, caseInsensitive);
+        String resolvedChildPrefix = resolveForComparison(dir + "/", caseInsensitive);
+        for (String path : manifest.getIgnoredFiles()) {
+            if (resolveForComparison(path, caseInsensitive).startsWith(resolvedChildPrefix)) {
+                return true;
+            }
+        }
+        for (String path : manifest.getIgnoredDirectories()) {
             String resolved = resolveForComparison(path, caseInsensitive);
             if (resolved.equals(resolvedDir) || resolved.startsWith(resolvedChildPrefix)) {
                 return true;

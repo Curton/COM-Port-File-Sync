@@ -1827,8 +1827,20 @@ public class SyncCoordinator {
             return;
         }
         if (dirToDelete.exists() && dirToDelete.isDirectory()) {
+            String[] contents = dirToDelete.list();
+            if (contents == null) {
+                eventBus.post(
+                        new SyncEvent.ErrorEvent(
+                                "Failed to inspect directory before delete: " + relativePath));
+                return;
+            }
+            if (contents.length > 0) {
+                eventBus.post(
+                        new SyncEvent.LogEvent("Skipping non-empty directory: " + relativePath));
+                return;
+            }
             eventBus.post(new SyncEvent.LogEvent("Deleting directory: " + relativePath));
-            if (deleteDirectoryRecursively(dirToDelete)) {
+            if (dirToDelete.delete()) {
                 eventBus.post(new SyncEvent.LogEvent("Directory deleted: " + relativePath));
                 cleanupEmptyDirectories(dirToDelete.getParentFile(), syncFolder);
                 flushSharedTextBetweenOperations();
@@ -2922,22 +2934,6 @@ public class SyncCoordinator {
         eventBus.post(new SyncEvent.LogEvent(sb.toString()));
     }
 
-    private boolean deleteDirectoryRecursively(File directory) {
-        if (directory == null || !directory.exists()) {
-            return true;
-        }
-        if (directory.isDirectory()) {
-            File[] files = directory.listFiles();
-            if (files != null) {
-                for (File file : files) {
-                    if (!deleteDirectoryRecursively(file)) {
-                        return false;
-                    }
-                }
-            }
-        }
-        return directory.delete();
-    }
 
     private void cleanupEmptyDirectories(File directory, File syncFolder) {
         if (directory == null || !directory.exists() || !directory.isDirectory()) {
