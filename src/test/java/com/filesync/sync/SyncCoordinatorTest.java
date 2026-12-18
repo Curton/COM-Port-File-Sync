@@ -2282,10 +2282,12 @@ class SyncCoordinatorTest {
     }
 
     @Test
-    void performSync_success_withdrawsDeliveredForReportedWriteFailures() throws IOException {
-        // The transfer reported success but the receiver could not write the file, so it does not
-        // hold this side's delivery: the marker must go, or a later arbitration would read the
-        // receiver's own content as a delivery and skip the conflict it deserves.
+    void performSync_success_keepsDeliveredForReportedWriteFailures() throws IOException {
+        // The transfer reported success but the receiver could not write the file: the bytes are
+        // queued in the receiver's pending-write service, and its Retry writes exactly them later.
+        // The base must not advance, but the delivered marker has to survive so that once the
+        // Retry lands, the receiver copy still reads as this side's delivery instead of
+        // receiver-side divergence (a false CONFLICT after the sender's next one-sided edit).
         String sentMd5 = FileChangeDetector.manifestMd5("locked content".getBytes());
         Files.writeString(new File(syncFolder, "locked.txt").toPath(), "locked content");
         FileChangeDetector.FileInfo locked =
@@ -2308,8 +2310,29 @@ class SyncCoordinatorTest {
                         new java.util.HashMap<>(),
                         java.util.Map.of("locked.txt", locked)));
 
-        assertNull(
-                stateStore().delivered("locked.txt"), "a reported write failure is not a delivery");
+        SyncStateStore store = stateStore();
+        assertNull(store.base("locked.txt"), "a reported write failure must not advance the base");
+        SyncStateStore.Confirmed delivered = store.delivered("locked.txt");
+        assertNotNull(
+                delivered,
+                "the delivered marker survives the write failure: the pending Retry writes these"
+                        + " bytes");
+        assertEquals(sentMd5, delivered.md5());
+
+        // The receiver's Retry lands the queued bytes and the sender edits once more: that is a
+        // one-sided modification, not a conflict.
+        Files.writeString(new File(syncFolder, "locked.txt").toPath(), "next one-sided edit");
+        File receiverDir = tempDir.resolve("receiver").toFile();
+        Files.createDirectories(receiverDir.toPath());
+        Files.writeString(new File(receiverDir, "locked.txt").toPath(), "locked content");
+        assertTrue(
+                ConflictAnalyzer.findConflicts(
+                                FileChangeDetector.generateManifest(syncFolder, false, false),
+                                FileChangeDetector.generateManifest(receiverDir, false, false),
+                                syncFolder,
+                                store)
+                        .isEmpty(),
+                "a receiver holding the retried delivery is a one-sided modification");
     }
 
     @Test

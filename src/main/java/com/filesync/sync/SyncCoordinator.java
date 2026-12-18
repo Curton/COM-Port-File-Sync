@@ -1748,25 +1748,6 @@ public class SyncCoordinator {
         }
     }
 
-    /**
-     * Withdraw delivered records for paths the peer could not write: what it holds is then provably
-     * not this side's delivery, so the marker must not suppress a future conflict.
-     */
-    private void withdrawDelivered(java.util.Collection<String> paths) {
-        if (paths == null || paths.isEmpty()) {
-            return;
-        }
-        SyncStateStore store = baseStateStore();
-        if (store == null) {
-            return;
-        }
-        for (String path : paths) {
-            if (path != null && !path.isEmpty()) {
-                store.forgetDelivered(path);
-            }
-        }
-    }
-
     /** Persist outstanding delivered records (an aborted session still delivered its files). */
     private void flushDeliveredState() {
         if (deliveredSinceFlush.get() == 0) {
@@ -1795,18 +1776,18 @@ public class SyncCoordinator {
             return;
         }
         boolean dirty = false;
-        List<String> failed = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             String path = msg.getParam(1 + i);
             if (path != null && !path.isEmpty()) {
                 store.remove(path);
-                failed.add(path);
                 dirty = true;
             }
         }
         if (dirty) {
-            // What the peer failed to write is not a delivery of ours, so the marker must go too.
-            withdrawDelivered(failed);
+            // The delivered marker stays: the receiver queues an unwritable file for a
+            // pending-write Retry, and once that Retry writes the bytes the peer holds this
+            // side's delivery again — keeping the marker stops the next arbitration from
+            // reading that copy as receiver-side divergence.
             eventBus.post(
                     new SyncEvent.LogEvent(
                             "Receiver reported "
@@ -1884,9 +1865,10 @@ public class SyncCoordinator {
      *       the new path is agreed-on on both sides (its old path is pruned below).
      *   <li>Converged files (local md5 == remote md5): nothing was transferred, but the base must
      *       keep tracking them or a later cache wipe would resurrect old conflicts.
-     *   <li>Deselected / failed writes: nothing is recorded, and a failed write also withdraws the
-     *       path's delivered record — what the peer holds is then provably not this side's
-     *       delivery, so it must not be read as one.
+     *   <li>Deselected / failed writes: nothing is confirmed (the base stays at the pre-session
+     *       state), but the path's delivered record is kept: the receiver holds an unwritable file
+     *       in its pending-write queue and a later Retry writes exactly that delivered content,
+     *       which must still read as this side's delivery.
      * </ul>
      */
     private void recordSenderBase(SyncPreviewPlan plan, Set<String> writeFailures) {
@@ -1959,9 +1941,8 @@ public class SyncCoordinator {
         }
 
         store.confirmAll(confirmations);
-        // A path the receiver could not write is not a delivery of ours even though its transfer
-        // reported success, so its marker must not suppress the next sync's conflict.
-        withdrawDelivered(writeFailures);
+        // Delivered records of write-failed paths stay: they never advance the base, and the
+        // receiver's pending-write Retry writes those very bytes later.
         store.prune(plan.getLocalFileInfos().keySet());
         store.flush();
     }

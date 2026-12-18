@@ -460,6 +460,71 @@ class SyncFeaturePathsTest {
         awaitSyncIdle();
     }
 
+    /**
+     * Reproduction of the false CONFLICT under completely one-way modification: a receiver file
+     * that was locked during one sync is written later by the pending-write Retry, and the sender
+     * edits it once more before the next preview. Only the sender ever changed the content, yet
+     * the preview reports a conflict: the sender's session ended with a write-failure report for
+     * the path, so it skipped the base confirmation and withdrew the delivered marker, while the
+     * receiver's Retry wrote the queued sender version without any state the sender's arbitration
+     * could match it against - the receiver's copy is neither the recorded base nor the remembered
+     * delivery.
+     */
+    @Test
+    @Timeout(240)
+    void anEditAfterALockedWriteWasRetriedOnTheReceiverIsNotAConflict() throws Exception {
+        RemotePeer sender = sender();
+        RemotePeer receiver = receiver();
+        List<String> pendingPaths = new CopyOnWriteArrayList<>();
+        receiver.manager()
+                .getEventBus()
+                .register(
+                        event -> {
+                            if (event.getType() == SyncEventType.PENDING_FILE_WRITE) {
+                                pendingPaths.addAll(pendingPathsOf(event));
+                            }
+                        });
+
+        String path = "retried-then-edited.txt";
+        byte[] first = "base version\n".getBytes(StandardCharsets.UTF_8);
+        byte[] second = "blocked second version\n".getBytes(StandardCharsets.UTF_8);
+        byte[] third = "sender's next edit\n".getBytes(StandardCharsets.UTF_8);
+
+        writeFile(sender.workspace(), path, first);
+        sender.sync();
+        awaitFileContent(receiver.workspace(), path, first);
+        awaitSyncIdle();
+
+        // The receiver's file is locked, so the transfer is queued as a pending write and the
+        // sender withdraws its record for the path.
+        File receiverFile = new File(receiver.workspace(), path);
+        assertTrue(receiverFile.setWritable(false), "the lock must be in place");
+        writeFile(sender.workspace(), path, second);
+        sender.sync();
+        await(
+                "the receiver queues the unwritable file",
+                () -> pendingPaths.contains(path),
+                AWAIT_MS);
+        awaitSyncIdle();
+
+        // The lock goes away; Retry writes the queued bytes. Only the sender has ever changed what
+        // the file says - the receiver merely accepted the sender's version.
+        assertTrue(receiverFile.setWritable(true), "releasing the lock must succeed");
+        receiver.manager().retryPendingWrites(List.of(path));
+        awaitFileContent(receiver.workspace(), path, second);
+        awaitSyncIdle();
+
+        // The sender edits once more. Still only the sender has changed anything.
+        writeFile(sender.workspace(), path, third);
+        SyncPreviewPlan plan = sender.sync();
+        awaitSyncIdle();
+
+        assertTrue(
+                plan.getConflicts().isEmpty(),
+                "only the sender ever changed this file, yet the preview reported a conflict: "
+                        + plan.getConflicts());
+    }
+
     // ------------------------------------------------------------------------------ helpers
 
     private static Set<String> pathsOf(List<com.filesync.sync.FileChangeDetector.FileInfo> files) {

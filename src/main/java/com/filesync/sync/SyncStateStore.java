@@ -30,8 +30,10 @@ import java.util.Map;
  * from "the peer changed the file itself": a session that delivers content but dies before its
  * end-of-session bookkeeping leaves the base stale while the peer holds the pushed version, and
  * without this marker the next preview reads that as receiver-side divergence and raises a conflict
- * for a file only the sender ever modified. A hand edit on the peer always moves R away from the
- * delivered md5, so it still surfaces as a conflict.
+ * for a file only the sender ever modified. The marker also survives a reported write failure: the
+ * receiver keeps the unwritable bytes queued in its pending-write service, and a later Retry writes
+ * exactly those bytes. A hand edit on the peer always moves R away from the delivered md5, so it
+ * still surfaces as a conflict.
  *
  * <p>Entries carry the manifest-normalized md5. A path without a hash (fast mode leaves binaries
  * unhashed) is never recorded — arbitration falls back to timestamps there, and a base that cannot
@@ -63,9 +65,8 @@ public final class SyncStateStore extends AbstractJsonStore<SyncStateStore.Entry
 
         /**
          * The content this side last pushed to the peer (manifest md5 + size), or null when the
-         * last delivery is not worth remembering (nothing pushed yet, withdrawn as a write failure,
-         * or superseded by a confirmed base with the same hash — see {@link
-         * SyncStateStore#recordDelivered}).
+         * last delivery is not worth remembering (nothing pushed yet, or superseded by a confirmed
+         * base with the same hash — see {@link SyncStateStore#recordDelivered}).
          */
         String deliveredMd5;
 
@@ -120,9 +121,9 @@ public final class SyncStateStore extends AbstractJsonStore<SyncStateStore.Entry
 
     /**
      * The content this side last pushed to the peer for {@code path}, or null when nothing is
-     * remembered (never pushed here, withdrawn as a write failure, or already confirmed as the
-     * base). Only the sender records this; a delivered transfer is not a confirmed one, so
-     * arbitration treats it as evidence about what the peer holds, never as an agreement.
+     * remembered (never pushed here, or already confirmed as the base). Only the sender records
+     * this; a delivered transfer is not a confirmed one, so arbitration treats it as evidence about
+     * what the peer holds, never as an agreement.
      */
     public synchronized Confirmed delivered(String path) {
         Entry entry = entries().get(path);
@@ -155,11 +156,7 @@ public final class SyncStateStore extends AbstractJsonStore<SyncStateStore.Entry
         markDirty();
     }
 
-    /**
-     * Forget the delivered state of {@code path}: the peer reported it could not write the pushed
-     * content, so what it holds is provably not this side's delivery and the marker must not
-     * suppress a future conflict.
-     */
+    /** Forget the delivered state of {@code path}. */
     public synchronized void forgetDelivered(String path) {
         Entry entry = entries().get(path);
         if (entry == null || entry.deliveredMd5 == null) {
