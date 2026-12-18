@@ -69,6 +69,20 @@ class GitStatusUtilTest {
     }
 
     @Test
+    void parseQuotedRawNonAsciiPathWithSpace() {
+        // With core.quotePath=false git leaves non-ASCII characters raw inside the quotes
+        // (paths are still quoted because they contain a space).
+        Set<String> paths = GitStatusUtil.parseGitStatusShort("?? \"中文 空格.txt\"\n");
+        assertEquals(Set.of("中文 空格.txt"), paths);
+    }
+
+    @Test
+    void dequoteQuotedPathWithRawAndOctalEscapedNonAscii() {
+        assertEquals("中文\t空格.txt", GitStatusUtil.dequoteGitPath("\"中文\\t空格.txt\""));
+        assertEquals("café 中文.txt", GitStatusUtil.dequoteGitPath("\"caf\\303\\251 中文.txt\""));
+    }
+
+    @Test
     void parseMixedMultipleLinesPreservesOrder() {
         String output =
                 " M src/Main.java\n"
@@ -301,6 +315,22 @@ class GitStatusUtilTest {
         assertFalse(changed.isEmpty());
         assertTrue(changed.contains("committed.txt"), "expected modified file in: " + changed);
         assertTrue(changed.contains("untracked.txt"), "expected untracked file in: " + changed);
+    }
+
+    @Test
+    void getChangedFilesReadsRawNonAsciiQuotedPathWhenQuotePathDisabled(@TempDir Path tempDir)
+            throws Exception {
+        assumeTrue(isGitAvailable(), "git is not installed; skipping integration test");
+        File repo = tempDir.toFile();
+        runGit(repo, "init");
+        runGit(repo, "config", "user.email", "test@example.com");
+        runGit(repo, "config", "user.name", "Test User");
+        runGit(repo, "config", "core.quotePath", "false");
+        // Space forces quoting even with core.quotePath=false; non-ASCII stays raw inside quotes.
+        Files.writeString(tempDir.resolve("中文 空格.txt"), "new\n", StandardCharsets.UTF_8);
+
+        Set<String> changed = GitStatusUtil.getChangedFiles(repo);
+        assertTrue(changed.contains("中文 空格.txt"), "expected non-ASCII path in: " + changed);
     }
 
     @Test

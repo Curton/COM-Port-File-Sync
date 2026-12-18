@@ -381,8 +381,9 @@ public final class GitStatusUtil {
     /**
      * Strip the surrounding double quotes (if present) from a porcelain-quoted path and unescape
      * the C-style sequences git emits: {@code \\}, {@code \"}, {@code \t}, {@code \n}, {@code \r},
-     * and {@code \nnn} octal byte escapes (which are UTF-8 encoded). Backslashes are normalized to
-     * forward slashes for cross-platform comparison.
+     * and {@code \nnn} octal byte escapes (which are UTF-8 encoded). Raw non-ASCII characters
+     * inside the quotes (when {@code core.quotePath=false}) are kept as-is. Backslashes are
+     * normalized to forward slashes for cross-platform comparison.
      */
     static String dequoteGitPath(String rawPath) {
         String s = rawPath;
@@ -392,36 +393,43 @@ public final class GitStatusUtil {
         }
         s = s.substring(1, s.length() - 1);
         StringBuilder out = new StringBuilder(s.length());
-        // Collect raw bytes so octal escapes can be re-decoded as UTF-8.
-        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        // Escapes (notably \nnn octal byte escapes) produce raw bytes that must be decoded as
+        // UTF-8 together. Literal characters are already decoded Unicode text (git emits raw
+        // UTF-8 inside the quotes when core.quotePath=false), so they are appended directly
+        // instead of being narrowed to a single byte.
+        java.io.ByteArrayOutputStream escapedBytes = new java.io.ByteArrayOutputStream();
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             if (c != '\\') {
-                bytes.write(c & 0xFF);
+                if (escapedBytes.size() > 0) {
+                    out.append(new String(escapedBytes.toByteArray(), StandardCharsets.UTF_8));
+                    escapedBytes.reset();
+                }
+                out.append(c);
                 continue;
             }
             i++;
             if (i >= s.length()) {
                 // Trailing backslash; emit literally.
-                bytes.write('\\');
+                escapedBytes.write('\\');
                 break;
             }
             char esc = s.charAt(i);
             switch (esc) {
                 case '\\':
-                    bytes.write('\\');
+                    escapedBytes.write('\\');
                     break;
                 case '"':
-                    bytes.write('"');
+                    escapedBytes.write('"');
                     break;
                 case 't':
-                    bytes.write('\t');
+                    escapedBytes.write('\t');
                     break;
                 case 'n':
-                    bytes.write('\n');
+                    escapedBytes.write('\n');
                     break;
                 case 'r':
-                    bytes.write('\r');
+                    escapedBytes.write('\r');
                     break;
                 default:
                     if (esc >= '0' && esc <= '7') {
@@ -437,14 +445,16 @@ public final class GitStatusUtil {
                             i++;
                             count++;
                         }
-                        bytes.write(val & 0xFF);
+                        escapedBytes.write(val & 0xFF);
                     } else {
                         // Unknown escape; keep the escaped char verbatim.
-                        bytes.write(esc & 0xFF);
+                        escapedBytes.write(esc & 0xFF);
                     }
             }
         }
-        out.append(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
+        if (escapedBytes.size() > 0) {
+            out.append(new String(escapedBytes.toByteArray(), StandardCharsets.UTF_8));
+        }
         return out.toString().replace('\\', '/');
     }
 }
