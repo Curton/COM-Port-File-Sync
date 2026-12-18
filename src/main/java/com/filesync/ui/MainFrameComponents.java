@@ -101,7 +101,8 @@ public class MainFrameComponents {
         sendToRemoteClipboardCheckBox = new JCheckBox();
         sendToRemoteClipboardCheckBox.setToolTipText(
                 "When checked, the sent text is copied directly into the remote clipboard");
-        sendToRemoteClipboardCheckBox.setMargin(new Insets(2, 4, 2, 4));
+        sendToRemoteClipboardCheckBox.setMargin(new Insets(2, 0, 2, 0));
+        sendToRemoteClipboardCheckBox.setIconTextGap(0);
 
         sendSharedTextButton = new JButton("Send Text");
         overwriteFromClipboardButton = new JButton("Overwrite from Clipboard");
@@ -210,7 +211,7 @@ public class MainFrameComponents {
         sharedScroll.setPreferredSize(new Dimension(0, 120));
         sharedPanel.add(sharedScroll, BorderLayout.CENTER);
 
-        JPanel clipboardButtonsPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 5));
+        JPanel clipboardButtonsPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 5));
         clipboardButtonsPanel.add(sendToRemoteClipboardCheckBox);
         clipboardButtonsPanel.add(sendSharedTextButton);
         clipboardButtonsPanel.add(overwriteFromClipboardButton);
