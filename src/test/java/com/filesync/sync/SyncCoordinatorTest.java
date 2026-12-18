@@ -584,7 +584,7 @@ class SyncCoordinatorTest {
     }
 
     @Test
-    void handleRmdir_postsError_whenSyncFolderNull() {
+    void handleRmdir_noErrorPosted_whenSyncFolderNull() {
         File nullFolder = null;
         SyncCoordinator coordinatorWithNullFolder =
                 new SyncCoordinator(
@@ -776,7 +776,7 @@ class SyncCoordinatorTest {
     }
 
     @Test
-    void handleFileDelete_postsError_whenSyncFolderNull() throws IOException {
+    void handleFileDelete_noErrorPosted_whenSyncFolderNull() throws IOException {
         File nullFolder = null;
         SyncCoordinator coordinatorWithNullFolder =
                 new SyncCoordinator(
