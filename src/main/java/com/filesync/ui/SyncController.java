@@ -192,9 +192,16 @@ public class SyncController implements SyncPreviewRenderer.ConflictResolver {
                         + (state.isSender() ? "Sender (A -> B)" : "Receiver (B <- A)"));
     }
 
+    /**
+     * True from the moment a Start Sync / preview passes its guards until the preflight (remote
+     * folder roundtrip and any mapping dialog) has finished and handed over to the preview step,
+     * which sets {@code previewInProgress} itself. Confined to the EDT.
+     */
+    private boolean preflightInFlight;
+
     public void startSync() {
         logController.log("[DEBUG] startSync: sender=" + state.isSender());
-        if (state.isPreviewInProgress()) {
+        if (state.isPreviewInProgress() || preflightInFlight) {
             // Another Start Sync / preview is already running its manifest roundtrip; two at
             // once would steal each other's protocol responses.
             logController.log("Sync preparation already in progress, ignoring request");
@@ -210,6 +217,10 @@ public class SyncController implements SyncPreviewRenderer.ConflictResolver {
 
     public void previewSync() {
         logController.log("[DEBUG] previewSync: entered");
+        if (preflightInFlight) {
+            logController.log("Sync preparation already in progress, ignoring request");
+            return;
+        }
         if (!ensureSenderRoleReady()) {
             logController.log("Waiting for sync from sender...");
             return;
@@ -381,6 +392,7 @@ public class SyncController implements SyncPreviewRenderer.ConflictResolver {
         String port = (String) components.getPortComboBox().getSelectedItem();
         String localPath = localFolder.getAbsolutePath();
 
+        preflightInFlight = true;
         SwingWorker<String, Void> preflightWorker =
                 new SwingWorker<String, Void>() {
                     @Override
@@ -471,6 +483,10 @@ public class SyncController implements SyncPreviewRenderer.ConflictResolver {
                                                     : e.getMessage()));
                             state.setPendingMappingRemotePath(null);
                             onProceed.run();
+                        } finally {
+                            // onProceed has already set previewInProgress synchronously, so
+                            // there is no unguarded gap between the two flags.
+                            preflightInFlight = false;
                         }
                     }
                 };
