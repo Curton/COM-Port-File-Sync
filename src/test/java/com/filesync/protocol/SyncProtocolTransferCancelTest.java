@@ -166,6 +166,25 @@ class SyncProtocolTransferCancelTest {
         assertTrue(port.sawCancelLine, "the control-plane cancel must reach the wire");
     }
 
+    @Test
+    void transferCancelStaysSilentWhenThePortSessionChanged() {
+        // An old session's late cleanup must not put CAN/CMD_CANCEL into the reopened port.
+        RecordingSerialPortManager port = new RecordingSerialPortManager(new byte[0]);
+        SyncProtocol protocol = new SyncProtocol(port);
+        port.simulateReconnect();
+
+        try {
+            protocol.sendTransferCancel();
+        } catch (IOException e) {
+            throw new AssertionError(
+                    "a stale cancel must stay silent rather than surface an error", e);
+        }
+
+        assertTrue(
+                port.writes.isEmpty(),
+                "no cancel bytes may be written into the new port session: " + port.writes.size());
+    }
+
     private static void await(CountDownLatch latch) {
         try {
             latch.await(10, TimeUnit.SECONDS);
@@ -201,6 +220,10 @@ class SyncProtocolTransferCancelTest {
             for (byte b : script) {
                 reads.add(b & 0xFF);
             }
+        }
+
+        void simulateReconnect() {
+            bumpSessionEpoch();
         }
 
         @Override

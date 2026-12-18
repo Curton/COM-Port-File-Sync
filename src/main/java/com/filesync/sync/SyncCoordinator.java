@@ -33,9 +33,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -148,6 +147,60 @@ public class SyncCoordinator {
     private static class SyncSession {
         final AtomicBoolean cancelRequested = new AtomicBoolean(false);
         final AtomicBoolean peerEngaged = new AtomicBoolean(false);
+
+        /**
+         * Port-session epoch this sync started on. A late cleanup from a session whose link was
+         * torn down and reopened must not write a cancel into the new connection.
+         */
+        final long portEpoch;
+
+        /**
+         * Counted down only when the worker has fully exited (performSync's finally cleanup
+         * included). A cancelled {@link Future} reports done immediately while its thread is still
+         * unwinding, so the future cannot serve as the worker-exit signal.
+         */
+        private final CountDownLatch workerExited = new CountDownLatch(1);
+
+        private boolean workerStarted;
+        private boolean workerFinished;
+
+        SyncSession(long portEpoch) {
+            this.portEpoch = portEpoch;
+        }
+
+        /**
+         * @return false when cancellation already won before the worker began executing.
+         */
+        synchronized boolean beginWorker() {
+            if (workerFinished) {
+                return false;
+            }
+            workerStarted = true;
+            return true;
+        }
+
+        synchronized void finishWorker() {
+            if (!workerFinished) {
+                workerFinished = true;
+                workerExited.countDown();
+            }
+        }
+
+        /** A cancellation that won before the worker began: nothing will run, so it is exited. */
+        synchronized void cancelBeforeStart() {
+            if (!workerStarted && !workerFinished) {
+                workerFinished = true;
+                workerExited.countDown();
+            }
+        }
+
+        void awaitWorkerExit() throws InterruptedException {
+            workerExited.await();
+        }
+
+        synchronized boolean isWorkerActive() {
+            return !workerFinished;
+        }
     }
 
     /**
@@ -386,18 +439,24 @@ public class SyncCoordinator {
         // Fresh token per start: a superseded worker keeps its own (cancelled) session, so this
         // restart cannot clear the cancellation the old worker has not observed yet.
         SyncSession previousSession = activeSyncSession;
-        SyncSession session = new SyncSession();
+        SyncSession session = new SyncSession(protocol.currentPortSessionEpoch());
         activeSyncSession = session;
         syncing.set(true);
         if (executor != null) {
-            Future<?> previousWorker = syncWorkerFuture;
-            syncWorkerFuture =
-                    executor.submit(
-                            () ->
-                                    runSyncWorker(
-                                            previousWorker, previousSession, session, planToUse));
+            try {
+                syncWorkerFuture =
+                        executor.submit(() -> runSyncWorker(previousSession, session, planToUse));
+            } catch (RuntimeException e) {
+                session.finishWorker();
+                if (activeSyncSession == session) {
+                    activeSyncSession = previousSession;
+                    syncWorkerFuture = null;
+                    syncing.set(false);
+                }
+                throw e;
+            }
         } else {
-            performSync(planToUse, session);
+            runSyncWorker(previousSession, session, planToUse);
         }
     }
 
@@ -898,39 +957,48 @@ public class SyncCoordinator {
      * wait the two performSync bodies could run concurrently and interleave frames on the wire.
      */
     private void runSyncWorker(
-            Future<?> previousWorker,
-            SyncSession previousSession,
-            SyncSession session,
-            SyncPreviewPlan planToUse) {
-        if (awaitPreviousWorker(previousWorker, session)) {
-            performSync(planToUse, session);
+            SyncSession previousSession, SyncSession session, SyncPreviewPlan planToUse) {
+        if (!session.beginWorker()) {
+            // Cancelled before the worker actually started: no work to run and the future
+            // cancellation already released the session for the next start.
             return;
         }
-        // Cancelled while waiting for the previous worker. A live previous worker only exists
-        // behind a cancelled session (the syncing gate blocks a restart otherwise), so its own
-        // unwinding reports the cancellation — repeating the notice here would log it twice. The
-        // report falls to us only if that worker slipped out through the normal completion path
-        // before observing its cancellation.
-        if (previousSession == null || !previousSession.cancelRequested.get()) {
-            eventBus.post(new SyncEvent.LogEvent("Sync cancelled"));
-            eventBus.post(new SyncEvent.SyncCancelledEvent());
+        try {
+            if (awaitPreviousWorker(previousSession, session)) {
+                performSync(planToUse, session);
+                return;
+            }
+            // Cancelled while waiting for the previous worker. A live previous worker only exists
+            // behind a cancelled session (the syncing gate blocks a restart otherwise), so its own
+            // unwinding reports the cancellation — repeating the notice here would log it twice.
+            // The report falls to us only if that worker slipped out through the normal completion
+            // path before observing its cancellation.
+            if ((previousSession == null || !previousSession.cancelRequested.get())
+                    && isSessionCurrent(session)) {
+                eventBus.post(new SyncEvent.LogEvent("Sync cancelled"));
+                eventBus.post(new SyncEvent.SyncCancelledEvent());
+            }
+            cleanupAfterWorker(session);
+        } finally {
+            session.finishWorker();
         }
-        cleanupAfterWorker(session);
     }
 
     /**
-     * Wait for the previous sync worker to exit. Returns false when this session was itself
-     * cancelled while waiting (an interrupt from {@link #interruptOngoingSync()}).
+     * Wait for the previous sync worker to fully exit. Returns false when this session was itself
+     * cancelled while waiting (an interrupt from {@link #interruptOngoingSync()}). The wait uses
+     * the session's exit latch rather than the worker's {@link Future}: cancelling a FutureTask
+     * marks it done immediately, while its thread may still be unwinding.
      */
-    private boolean awaitPreviousWorker(Future<?> previousWorker, SyncSession session) {
-        if (previousWorker == null) {
+    private boolean awaitPreviousWorker(SyncSession previousSession, SyncSession session) {
+        if (previousSession == null) {
             return true;
         }
         boolean wasInterrupted = false;
         try {
             while (true) {
                 try {
-                    previousWorker.get();
+                    previousSession.awaitWorkerExit();
                     return true;
                 } catch (InterruptedException e) {
                     wasInterrupted = true;
@@ -939,12 +1007,8 @@ public class SyncCoordinator {
                     }
                     // An interrupt unrelated to this session's cancellation (e.g. executor
                     // shutdown): the throw already cleared the interrupt status, so the next
-                    // get() blocks again. Re-setting the flag inside the loop would spin
-                    // against it; restore it once on exit instead.
-                } catch (ExecutionException | CancellationException e) {
-                    // The previous worker already failed out (or was cancelled before running);
-                    // its own finally performed the cleanup.
-                    return true;
+                    // await blocks again. Re-setting the flag inside the loop would spin against
+                    // it; restore it once on exit instead.
                 }
             }
         } finally {
@@ -975,8 +1039,8 @@ public class SyncCoordinator {
     }
 
     public boolean hasActiveSyncWorker() {
-        Future<?> worker = syncWorkerFuture;
-        return worker != null && !worker.isDone();
+        SyncSession session = activeSyncSession;
+        return syncWorkerFuture != null && session != null && session.isWorkerActive();
     }
 
     /**
@@ -986,9 +1050,21 @@ public class SyncCoordinator {
      */
     public void interruptOngoingSync() {
         Future<?> worker = syncWorkerFuture;
+        SyncSession session = activeSyncSession;
         if (worker != null) {
             worker.cancel(true);
         }
+        if (session != null) {
+            // If cancellation won before the task was scheduled to run, no thread will ever reach
+            // the worker's finally block; release the exit latch here so a restart does not wait
+            // forever for a thread that does not exist.
+            session.cancelBeforeStart();
+        }
+    }
+
+    /** Whether the session still belongs to the live serial port session. */
+    private boolean isSessionCurrent(SyncSession session) {
+        return session != null && protocol.currentPortSessionEpoch() == session.portEpoch;
     }
 
     /**
@@ -1001,14 +1077,22 @@ public class SyncCoordinator {
      * sync already installed. The shared syncing flag is the manager's to clear, not ours.
      */
     public void resetForLinkLoss() {
+        SyncSession session = activeSyncSession;
         activeSyncSession = null;
+        if (session != null) {
+            session.cancelBeforeStart();
+        }
         syncWorkerFuture = null;
         activeSignatureCache = null;
         receiverWriteFailures.clear();
     }
 
     private void notifyRemoteCancelledIfNeeded(SyncSession session) {
-        if (!connectionAliveSupplier.getAsBoolean()) {
+        // A worker from a torn-down serial session can wake long after the user reconnected. The
+        // link-alive flag now describes the NEW connection, so writing a cancel or draining the
+        // input buffer here would corrupt the new session's stream: only the session that is
+        // still on the live port may notify.
+        if (!isSessionCurrent(session) || !connectionAliveSupplier.getAsBoolean()) {
             return;
         }
         boolean alreadySent = protocol.consumeTransferCancelSentInRetry();
@@ -1023,6 +1107,9 @@ public class SyncCoordinator {
                 eventBus.post(
                         new SyncEvent.LogEvent(
                                 "Failed to send cancel notification to remote: " + e.getMessage()));
+            }
+            if (!isSessionCurrent(session)) {
+                return;
             }
             try {
                 protocol.clearInputBuffer();
@@ -1045,6 +1132,12 @@ public class SyncCoordinator {
         if (session.cancelRequested.get()) {
             eventBus.post(new SyncEvent.LogEvent("Sync cancelled"));
             eventBus.post(new SyncEvent.SyncCancelledEvent());
+            throw new SyncCancelledException();
+        }
+        if (!isSessionCurrent(session)) {
+            // The serial port this session ran on was closed/reopened (teardown and reconnect):
+            // stop between operations instead of touching the new connection. Silent, like a late
+            // cleanup from a dead session.
             throw new SyncCancelledException();
         }
     }
@@ -1295,12 +1388,12 @@ public class SyncCoordinator {
 
     /**
      * Validate a peer-supplied relative path before acknowledging a single-file receive command.
-     * Must run before {@code protocol.sendAck()}: once the sender sees the ACK it enters the
-     * XMODEM handshake and would otherwise wait {@code HANDSHAKE_TIMEOUT_MS} for a 'C'/'W' that
-     * never comes. An invalid path is rejected explicitly with CMD_ERROR (so the sender's
-     * {@code waitForCommand(CMD_ACK)} fails immediately instead of timing out) and raised as
-     * {@link TransferRejectedException} so the receive skeleton keeps the session alive instead
-     * of escalating to a communication failure.
+     * Must run before {@code protocol.sendAck()}: once the sender sees the ACK it enters the XMODEM
+     * handshake and would otherwise wait {@code HANDSHAKE_TIMEOUT_MS} for a 'C'/'W' that never
+     * comes. An invalid path is rejected explicitly with CMD_ERROR (so the sender's {@code
+     * waitForCommand(CMD_ACK)} fails immediately instead of timing out) and raised as {@link
+     * TransferRejectedException} so the receive skeleton keeps the session alive instead of
+     * escalating to a communication failure.
      */
     private void validateIncomingPath(File syncFolder, String relativePath) throws IOException {
         try {
@@ -1311,8 +1404,7 @@ public class SyncCoordinator {
             } catch (IOException ignored) {
                 // The link is gone for another reason; liveness detection handles it.
             }
-            throw new TransferRejectedException(
-                    "Invalid path rejected: " + relativePath, e);
+            throw new TransferRejectedException("Invalid path rejected: " + relativePath, e);
         }
     }
 
@@ -2237,7 +2329,9 @@ public class SyncCoordinator {
             }
             if (anyFileFailed) {
                 exitSyncIfCancelled(session);
-                protocol.sendTransferCancel();
+                if (isSessionCurrent(session)) {
+                    protocol.sendTransferCancel();
+                }
                 throw new IOException(
                         "Failed to transfer " + inBatch + " file(s) after fallback attempts");
             }
@@ -2739,7 +2833,9 @@ public class SyncCoordinator {
                                         savedOpIndex, totalOperationsRef[0], fileInfo.getPath()));
                         if (!sentOk) {
                             try {
-                                protocol.sendTransferCancel();
+                                if (isSessionCurrent(session)) {
+                                    protocol.sendTransferCancel();
+                                }
                             } catch (IOException ignored) {
                                 // The link is already gone; the local error is reported above.
                             }
@@ -2966,7 +3062,7 @@ public class SyncCoordinator {
             }
             // When the link is already down (local teardown), this late "cancelled" notice would
             // only confuse the next session's log; the worker still exits through its finally.
-            if (connectionAliveSupplier.getAsBoolean()) {
+            if (isSessionCurrent(session) && connectionAliveSupplier.getAsBoolean()) {
                 eventBus.post(
                         new SyncEvent.LogEvent(
                                 localCancel ? "Sync cancelled" : "Sync cancelled by remote"));
@@ -2979,7 +3075,7 @@ public class SyncCoordinator {
                 // cancelled this session (interruptOngoingSync unwinds the blocked read the
                 // same way), so only report when the link is still alive.
                 notifyRemoteCancelledIfNeeded(session);
-                if (connectionAliveSupplier.getAsBoolean()) {
+                if (isSessionCurrent(session) && connectionAliveSupplier.getAsBoolean()) {
                     eventBus.post(new SyncEvent.LogEvent("Sync cancelled"));
                     eventBus.post(new SyncEvent.SyncCancelledEvent());
                 }
@@ -2989,7 +3085,7 @@ public class SyncCoordinator {
                 // starts instead of idling until the next heartbeat check declares the loss.
                 // When the link is already down the connection layer owns the loss, so a late
                 // "Sync failed" is noise; genuine failures on a live link still surface.
-                if (connectionAliveSupplier.getAsBoolean()) {
+                if (isSessionCurrent(session) && connectionAliveSupplier.getAsBoolean()) {
                     if (isReadTimeout(e)) {
                         communicationFailureReporter.accept(
                                 "Connection lost - read timeout during sync: " + e.getMessage());

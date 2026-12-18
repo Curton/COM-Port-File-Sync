@@ -1259,6 +1259,73 @@ class XModemTransferTest {
     }
 
     @Test
+    void sendCancelSignalRejectsAStalePortSessionWithoutWriting() {
+        StagedTestSerialPortManager serialPort =
+                new StagedTestSerialPortManager(new byte[0], new byte[0], 0);
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+        serialPort.simulateReconnect(); // a teardown/reconnect moved the port to a new session
+
+        assertThrows(
+                IOException.class,
+                () -> transfer.sendCancelSignal(),
+                "a cancel from the old port session must be rejected");
+        assertThrows(
+                IOException.class,
+                () -> transfer.sendCancelSignal(0),
+                "an explicitly pinned stale epoch must be rejected too");
+        assertTrue(
+                serialPort.getWrites().isEmpty(),
+                "no CAN may be written into the new port session: " + serialPort.getWrites());
+    }
+
+    @Test
+    @Timeout(20)
+    void sendEotAbortsWithoutWritingWhenThePortSessionChangesAfterTheLastBlock() throws Exception {
+        // Script: handshake 'C', ACK drained by drainExtraHandshakeChars, ACK drained by
+        // sendBlock's stale-char drain, ACK for the single data block. Reading that last ACK
+        // bumps the port epoch, so sendEOT must abort instead of writing EOT into the new session.
+        byte[] input = {
+            XModemTransfer.C, XModemTransfer.ACK, XModemTransfer.ACK, XModemTransfer.ACK
+        };
+        RestageableTestSerialPortManager serialPort = new RestageableTestSerialPortManager();
+        AtomicBoolean tornDown = new AtomicBoolean();
+        serialPort.stage(
+                input,
+                () -> {
+                    if (tornDown.compareAndSet(false, true)) {
+                        serialPort.teardownSession();
+                    }
+                });
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        IOException failure = assertThrows(IOException.class, () -> transfer.send(new byte[10]));
+
+        assertTrue(
+                failure.getMessage().contains("Serial session changed"),
+                "the EOT loop must abort on the session change: " + failure.getMessage());
+        assertEquals(
+                0,
+                countWrites(serialPort.getWrites(), new byte[] {XModemTransfer.EOT}),
+                "EOT must not be written into the reopened port's session");
+    }
+
+    @Test
+    void sendInterleavedFrameRejectsAStalePortSessionWithoutWriting() {
+        StagedTestSerialPortManager serialPort =
+                new StagedTestSerialPortManager(new byte[0], new byte[0], 0);
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+        serialPort.simulateReconnect();
+
+        assertThrows(
+                IOException.class,
+                () -> transfer.sendInterleavedFrame(INTERLEAVE_FRAME),
+                "an interleaved frame must be fenced to the port session it started on");
+        assertTrue(
+                serialPort.getWrites().isEmpty(),
+                "no frame may be written into the new port session: " + serialPort.getWrites());
+    }
+
+    @Test
     @Timeout(20)
     void receiveAfterAnAbortedLoneBracketPushbackStartsWithACleanByteState() throws Exception {
         // First receive: '[' followed by a non-'[' byte whose read coincides with the port

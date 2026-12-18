@@ -187,6 +187,16 @@ public class SyncProtocol {
 
     private final SerialPortManager serialPort;
     private final XModemTransfer xmodem;
+
+    /**
+     * Port-session epoch this protocol instance was last reset for (constructor or {@link
+     * #resetSessionState()}, which runs on teardown and again on a fresh connection). Cancel writes
+     * that do not belong to a single transfer are fenced against it: a stale session's late cleanup
+     * must stay silent on a reopened port. Pinned to the live epoch at reset rather than read at
+     * write time so a stale caller cannot become "current" by waiting for a reconnect.
+     */
+    private volatile long protocolSessionEpoch;
+
     // Volatile: shortened at runtime by the folder-context preflight (a SwingWorker thread) and
     // the sync worker's manifest wait while the listener thread and other workers keep reading
     // it between their wait slices, so every thread must see the latest configured value.
@@ -217,9 +227,19 @@ public class SyncProtocol {
         this.serialPort = serialPort;
         this.xmodem = new XModemTransfer(serialPort);
         this.timeoutMs = DEFAULT_TIMEOUT_MS;
+        this.protocolSessionEpoch = serialPort.currentEpoch();
         this.xmodem.setBlockBoundaryHook(this::flushPendingSharedTextBetweenBlocks);
         this.xmodem.setReceiveBoundaryHook(this::flushPendingSharedTextAtReceiveBoundary);
         this.xmodem.setInterleavedFrameClassifier(this::classifyAndDispatchInterleavedFrame);
+    }
+
+    /**
+     * Current port-session epoch ({@link SerialPortManager#currentEpoch()}). Callers pin an epoch
+     * when a long-lived operation starts and compare it later to detect a close/reopen underneath
+     * them, so an old session cannot write into the new one.
+     */
+    public long currentPortSessionEpoch() {
+        return serialPort.currentEpoch();
     }
 
     public void setProgressListener(XModemTransfer.TransferProgressListener listener) {
@@ -842,8 +862,8 @@ public class SyncProtocol {
      * command/ACK handshake up to {@link #SEND_HANDSHAKE_ATTEMPTS} times.
      *
      * <p>Recovery contract: each retry first ejects the peer from any blocked {@code
-     * xmodem.receive()} ({@link #resyncForCommandRetry()}), because a handshake failure can also
-     * mean the receiver did accept the command and its ACK was lost on the way back. Once the
+     * xmodem.receive()} ({@link #resyncForCommandRetry(long)}), because a handshake failure can
+     * also mean the receiver did accept the command and its ACK was lost on the way back. Once the
      * XMODEM phase is entered, any failure ({@code xmodem.send} returning {@code false} or
      * throwing) is terminal: a transfer-cancel is sent to release the receiver from its blocking
      * {@code xmodem.receive()} and no further attempts are made. A re-sent command after a
@@ -869,13 +889,14 @@ public class SyncProtocol {
             String notifyMessage,
             String cancelMessage)
             throws IOException {
-        HandshakeFailure failure = runHandshakeRetry(announcement, payload);
+        long operationEpoch = serialPort.currentEpoch();
+        HandshakeFailure failure = runHandshakeRetry(announcement, payload, operationEpoch);
         if (failure == null) {
             return;
         }
 
         String detail = xmodem.getLastErrorMessage();
-        if (detail == null || detail.isEmpty()) {
+        if (detail == null || detail.isEmpty() || serialPort.currentEpoch() != operationEpoch) {
             detail =
                     failure.lastFailure() != null
                             ? failure.lastFailure().getMessage()
@@ -895,8 +916,11 @@ public class SyncProtocol {
             finalEx.addSuppressed(failure.lastFailure());
         }
         // Notify the receiver so it exits any XMODEM receive loop still pending from a
-        // command-phase failure (an XMODEM-phase failure already sent a cancel).
-        notifyPeerOfSendFailure(notifyMessage);
+        // command-phase failure (an XMODEM-phase failure already sent a cancel). A session that
+        // was torn down under the transfer must stay silent: the line belongs to the new one.
+        if (serialPort.currentEpoch() == operationEpoch) {
+            notifyPeerOfSendFailure(notifyMessage);
+        }
         throw maybePeerCancelled(finalEx, cancelMessage);
     }
 
@@ -914,8 +938,13 @@ public class SyncProtocol {
      * caller's terminal handling. Also used directly by {@link #sendBatch}, whose exhaustion is
      * reported as a {@code false} return instead of an exception.
      */
-    private HandshakeFailure runHandshakeRetry(TransferAnnouncement announcement, byte[] payload)
+    private HandshakeFailure runHandshakeRetry(
+            TransferAnnouncement announcement, byte[] payload, long operationEpoch)
             throws IOException {
+        if (serialPort.currentEpoch() != operationEpoch) {
+            return new HandshakeFailure(
+                    0, new IOException("Serial session changed since the transfer started"));
+        }
         transferCancelSentInRetry.set(false);
         // A cancel left over from an earlier transfer must not make this failure look like one
         // the peer asked for; only the XMODEM phase of this attempt may set it again.
@@ -924,6 +953,10 @@ public class SyncProtocol {
         IOException lastFailure = null;
         for (int attempt = 1; attempt <= SEND_HANDSHAKE_ATTEMPTS; attempt++) {
             attemptsUsed = attempt;
+            if (serialPort.currentEpoch() != operationEpoch) {
+                lastFailure = new IOException("Serial session changed since the transfer started");
+                break;
+            }
             if (Thread.currentThread().isInterrupted()) {
                 // A user cancel landed before the attempt started: report the interruption, not
                 // "0 attempt(s)" with whatever detail the previous transfer left behind.
@@ -951,7 +984,21 @@ public class SyncProtocol {
                 if (e instanceof TransferCancelledException) {
                     throw (TransferCancelledException) e;
                 }
+                if (serialPort.currentEpoch() != operationEpoch) {
+                    // The port was closed/reopened underneath the transfer: this session is gone.
+                    lastFailure =
+                            new IOException("Serial session changed since the transfer started", e);
+                    break;
+                }
                 lastFailure = e;
+            }
+
+            if (serialPort.currentEpoch() != operationEpoch) {
+                if (lastFailure == null) {
+                    lastFailure =
+                            new IOException("Serial session changed since the transfer started");
+                }
+                break;
             }
 
             if (xmodemPhase) {
@@ -962,13 +1009,17 @@ public class SyncProtocol {
                 boolean wasInterrupted = Thread.interrupted();
                 try {
                     try {
-                        sendTransferCancel();
-                        transferCancelSentInRetry.set(true);
+                        sendTransferCancel(operationEpoch);
+                        if (serialPort.currentEpoch() == operationEpoch) {
+                            transferCancelSentInRetry.set(true);
+                        }
                     } catch (IOException ignored) {
                     }
-                    try {
-                        clearInputBuffer();
-                    } catch (IOException ignored) {
+                    if (serialPort.currentEpoch() == operationEpoch) {
+                        try {
+                            clearInputBuffer();
+                        } catch (IOException ignored) {
+                        }
                     }
                 } finally {
                     if (wasInterrupted) {
@@ -980,7 +1031,7 @@ public class SyncProtocol {
 
             // Command/ACK-phase failure: retry only after ejecting a possibly-stuck receiver
             // from xmodem.receive() (its ACK may have been lost after it accepted the command).
-            resyncForCommandRetry();
+            resyncForCommandRetry(operationEpoch);
             if (Thread.currentThread().isInterrupted()) {
                 break;
             }
@@ -1608,16 +1659,22 @@ public class SyncProtocol {
         // Retry only the command/ACK handshake, per the shared contract of
         // sendWithHandshakeRetry. Unlike the single-file senders, exhaustion is reported as a
         // false return rather than an exception, so the loop is used directly here.
+        long operationEpoch = serialPort.currentEpoch();
         HandshakeFailure failure =
                 runHandshakeRetry(
-                        () -> sendCommand(CMD_BATCH_DATA, String.valueOf(batch.length)), batch);
+                        () -> sendCommand(CMD_BATCH_DATA, String.valueOf(batch.length)),
+                        batch,
+                        operationEpoch);
         if (failure == null) {
             return true;
         }
         // All attempts failed. Notify the receiver so it exits any XMODEM receive loop still
         // pending from a command-phase failure (an XMODEM-phase failure already sent a cancel).
-        notifyPeerOfSendFailure(
-                "Batch transfer failed after " + failure.attemptsUsed() + " attempt(s)");
+        // A session torn down under the transfer stays silent (the wire is the new session's).
+        if (serialPort.currentEpoch() == operationEpoch) {
+            notifyPeerOfSendFailure(
+                    "Batch transfer failed after " + failure.attemptsUsed() + " attempt(s)");
+        }
         return false;
     }
 
@@ -2556,11 +2613,29 @@ public class SyncProtocol {
      * Cancel an in-flight XMODEM transfer (control-plane cancel). Sends both the XMODEM CAN signal
      * (data-plane) and CMD_CANCEL (control-plane) to ensure the remote is notified at both levels
      * and does not timeout.
+     *
+     * <p>Fenced to the port session this protocol instance was last reset for: a stale caller from
+     * a torn-down connection must not write CAN/CANCEL into the reopened port's new session.
      */
     public void sendTransferCancel() throws IOException {
+        sendTransferCancel(protocolSessionEpoch);
+    }
+
+    /**
+     * Same as {@link #sendTransferCancel()}, pinned to {@code expectedPortEpoch}: a long-lived
+     * operation (a handshake retry loop) passes the epoch it started on so a close/reopen in the
+     * meantime silences its cancel instead of corrupting the new session's stream.
+     */
+    public void sendTransferCancel(long expectedPortEpoch) throws IOException {
         lockWire();
         try {
-            xmodem.sendCancelSignal();
+            if (serialPort.currentEpoch() != expectedPortEpoch) {
+                return;
+            }
+            xmodem.sendCancelSignal(expectedPortEpoch);
+            if (serialPort.currentEpoch() != expectedPortEpoch) {
+                return;
+            }
             sendCancelCommand();
         } finally {
             unlockWire();
@@ -2577,13 +2652,19 @@ public class SyncProtocol {
      * idempotent, so an idle peer is unaffected (its frame parser resyncs past the stray bytes).
      * Also drains our own input so a torn frame does not poison the next read.
      */
-    private void resyncForCommandRetry() {
+    private void resyncForCommandRetry(long operationEpoch) {
         boolean wasInterrupted = Thread.interrupted();
         try {
+            if (serialPort.currentEpoch() != operationEpoch) {
+                return;
+            }
             try {
-                xmodem.sendCancelSignal();
+                xmodem.sendCancelSignal(operationEpoch);
             } catch (IOException ignored) {
                 // The link is broken anyway; the retry (or its failure) surfaces it.
+            }
+            if (serialPort.currentEpoch() != operationEpoch) {
+                return;
             }
             try {
                 clearInputBuffer();
@@ -3267,6 +3348,7 @@ public class SyncProtocol {
      * race-safe — a late worker's own finally merely re-clears the same flags.
      */
     public void resetSessionState() {
+        protocolSessionEpoch = serialPort.currentEpoch();
         endXmodemSession();
         lineHandover.lock();
         try {

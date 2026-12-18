@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -262,6 +263,174 @@ class ReconnectRecoveryTest {
             assertTrue(
                     errors.stream().noneMatch(msg -> msg.contains("Sync already in progress")),
                     "Second sync should not be rejected as already in progress");
+        } finally {
+            shutdownExecutor(executor);
+        }
+    }
+
+    @Test
+    void restartAfterInterruptWaitsForCancelledWorkerThreadToExit() throws Exception {
+        Files.writeString(tempDir.resolve("test.txt"), "payload");
+
+        AtomicBoolean syncing = new AtomicBoolean(false);
+        BlockingSyncProtocol protocol = new BlockingSyncProtocol();
+        SimpleSyncEventBus eventBus = new SimpleSyncEventBus();
+        AtomicInteger syncStartedCount = new AtomicInteger();
+        List<String> errors = new ArrayList<>();
+        eventBus.register(
+                event -> {
+                    if (event instanceof SyncEvent.SyncStartedEvent) {
+                        syncStartedCount.incrementAndGet();
+                    } else if (event instanceof SyncEvent.ErrorEvent errorEvent) {
+                        errors.add(errorEvent.getMessage());
+                    }
+                });
+
+        SyncCoordinator coordinator = newBlockingSyncCoordinator(protocol, eventBus, syncing);
+        ScheduledExecutorService executor = Executors.newScheduledThreadPool(2);
+        coordinator.setExecutor(executor);
+        try {
+            protocol.setBlockAtManifestWait(true);
+            protocol.setIgnoreInterruptAtWait(true);
+            coordinator.startSync();
+            assertTrue(
+                    protocol.awaitFirstWaitEntered(Duration.ofSeconds(2)),
+                    "First sync should reach the blocked manifest wait");
+
+            // Cancel the running sync: Future.cancel(true) marks the future done immediately, but
+            // the worker thread ignores the interrupt and stays parked until the scripted wait
+            // releases. It is therefore still an active worker whose unwind can still write.
+            coordinator.cancelOngoingSync();
+            coordinator.interruptOngoingSync();
+            assertTrue(
+                    coordinator.hasActiveSyncWorker(),
+                    "A cancelled future whose thread is still unwinding must still count as active");
+
+            protocol.setBlockAtManifestWait(false);
+            coordinator.startSync();
+            Thread.sleep(400);
+            assertEquals(
+                    1,
+                    syncStartedCount.get(),
+                    "The restarted worker must not run performSync while the cancelled old thread"
+                            + " still lives");
+            assertEquals(
+                    1,
+                    protocol.manifestWaitEntries(),
+                    "The restarted worker must not touch the protocol before the old thread exits");
+
+            protocol.releaseBlockedWait();
+            waitUntil(() -> syncStartedCount.get() >= 2, Duration.ofSeconds(2));
+            waitUntil(() -> !coordinator.isSyncing(), Duration.ofSeconds(5));
+            assertTrue(
+                    errors.stream().noneMatch(msg -> msg.contains("Sync already in progress")),
+                    "The restarted sync should not be rejected as already in progress");
+        } finally {
+            shutdownExecutor(executor);
+        }
+    }
+
+    @Test
+    void lateCleanupFromTornDownSessionDoesNotTouchReconnectedPort() throws Exception {
+        Files.writeString(tempDir.resolve("test.txt"), "payload");
+
+        RecordingEpochPort port = new RecordingEpochPort();
+        AtomicBoolean connectionAlive = new AtomicBoolean(true);
+        CountDownLatch waitEntered = new CountDownLatch(1);
+        CountDownLatch releaseWait = new CountDownLatch(1);
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        SimpleSyncEventBus eventBus = new SimpleSyncEventBus();
+        eventBus.register(events::add);
+
+        SyncProtocol protocol =
+                new SyncProtocol(port) {
+                    @Override
+                    public void requestManifest(boolean respectGitignore, boolean fastMode) {}
+
+                    @Override
+                    public Message waitForCommand(String expectedCommand) throws IOException {
+                        if (SyncProtocol.CMD_MANIFEST_DATA.equals(expectedCommand)) {
+                            waitEntered.countDown();
+                            // Models an uninterruptible native read that only fails at its next
+                            // timeout, after the user has already reconnected.
+                            while (true) {
+                                try {
+                                    releaseWait.await();
+                                    break;
+                                } catch (InterruptedException ignored) {
+                                    // Keep waiting until the scripted read timeout releases us.
+                                }
+                            }
+                            throw new IOException("Read timeout");
+                        }
+                        return new Message(expectedCommand, new String[0]);
+                    }
+
+                    @Override
+                    public Message waitForCommand(String expectedCommand, long maxIdleMs)
+                            throws IOException {
+                        return waitForCommand(expectedCommand);
+                    }
+
+                    @Override
+                    public void sendAck() {}
+                };
+
+        AtomicBoolean syncing = new AtomicBoolean(false);
+        SyncCoordinator coordinator =
+                new SyncCoordinator(
+                        protocol,
+                        eventBus,
+                        () -> tempDir.toFile(),
+                        () -> false,
+                        () -> false,
+                        () -> false,
+                        connectionAlive::get,
+                        () -> true,
+                        () -> true,
+                        pendingWriteService,
+                        syncing,
+                        () -> {},
+                        () -> {},
+                        () -> {});
+        ScheduledExecutorService executor = Executors.newScheduledThreadPool(2);
+        coordinator.setExecutor(executor);
+        try {
+            coordinator.startSync();
+            assertTrue(
+                    waitEntered.await(2, java.util.concurrent.TimeUnit.SECONDS),
+                    "First sync should reach the blocked manifest wait");
+
+            // Link teardown, reset, reconnect (port epoch bumps) and the new link comes alive
+            // while the old worker is still parked in its read.
+            connectionAlive.set(false);
+            coordinator.cancelOngoingSync();
+            coordinator.interruptOngoingSync();
+            coordinator.resetForLinkLoss();
+            port.reconnect();
+            connectionAlive.set(true);
+
+            releaseWait.countDown();
+            waitUntil(
+                    () ->
+                            ((java.util.concurrent.ScheduledThreadPoolExecutor) executor)
+                                            .getCompletedTaskCount()
+                                    >= 1,
+                    Duration.ofSeconds(2));
+            Thread.sleep(100);
+
+            assertTrue(
+                    port.writes.isEmpty(),
+                    "Late cleanup from the torn-down session must not write into the new session: "
+                            + port.writes);
+            assertEquals(
+                    0,
+                    port.clearCalls.get(),
+                    "Late cleanup must not purge the new session's input buffer");
+            assertTrue(
+                    events.stream().noneMatch(e -> e instanceof SyncEvent.SyncCancelledEvent),
+                    "A late cancellation from the dead session must not surface on the new link: "
+                            + events);
         } finally {
             shutdownExecutor(executor);
         }
@@ -771,11 +940,51 @@ class ReconnectRecoveryTest {
         }
     }
 
+    private static final class RecordingEpochPort extends SerialPortManager {
+        final List<byte[]> writes = new CopyOnWriteArrayList<>();
+        final AtomicInteger clearCalls = new AtomicInteger();
+
+        void reconnect() {
+            bumpSessionEpoch();
+        }
+
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+
+        @Override
+        public int available() {
+            return 0;
+        }
+
+        @Override
+        public int read() {
+            return -1;
+        }
+
+        @Override
+        public void write(int b) {
+            writes.add(new byte[] {(byte) b});
+        }
+
+        @Override
+        public void write(byte[] data) {
+            writes.add(data.clone());
+        }
+
+        @Override
+        public void clearInputBuffer() {
+            clearCalls.incrementAndGet();
+        }
+    }
+
     private static final class BlockingSyncProtocol extends SyncProtocol {
         private final CountDownLatch firstWaitEntered = new CountDownLatch(1);
         private final CountDownLatch releaseWait = new CountDownLatch(1);
         private final AtomicInteger manifestWaitEntries = new AtomicInteger();
         private volatile boolean blockAtManifestWait;
+        private volatile boolean ignoreInterruptAtWait;
 
         BlockingSyncProtocol() {
             super(new StubSerialPortManager(true));
@@ -783,6 +992,11 @@ class ReconnectRecoveryTest {
 
         void setBlockAtManifestWait(boolean blockAtManifestWait) {
             this.blockAtManifestWait = blockAtManifestWait;
+        }
+
+        /** When true, the blocked wait swallows interrupts, modelling an uninterruptible stage. */
+        void setIgnoreInterruptAtWait(boolean ignoreInterruptAtWait) {
+            this.ignoreInterruptAtWait = ignoreInterruptAtWait;
         }
 
         boolean awaitFirstWaitEntered(Duration timeout) throws InterruptedException {
@@ -811,12 +1025,23 @@ class ReconnectRecoveryTest {
                 manifestWaitEntries.incrementAndGet();
                 if (blockAtManifestWait) {
                     firstWaitEntered.countDown();
-                    try {
-                        releaseWait.await();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException(
-                                "Interrupted while simulating blocked manifest wait", e);
+                    if (ignoreInterruptAtWait) {
+                        while (true) {
+                            try {
+                                releaseWait.await();
+                                break;
+                            } catch (InterruptedException ignored) {
+                                // An uninterruptible stage keeps waiting until it finishes.
+                            }
+                        }
+                    } else {
+                        try {
+                            releaseWait.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException(
+                                    "Interrupted while simulating blocked manifest wait", e);
+                        }
                     }
                 }
             }

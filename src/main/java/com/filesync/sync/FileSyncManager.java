@@ -540,6 +540,7 @@ public class FileSyncManager {
     }
 
     public void cancelSync() {
+        long portEpoch = serialPort.currentEpoch();
         syncCoordinator.cancelOngoingSync();
         syncCancelInProgress.set(true);
         try {
@@ -552,12 +553,12 @@ public class FileSyncManager {
                 ScheduledExecutorService exec = executor;
                 if (exec != null && !exec.isShutdown()) {
                     try {
-                        exec.submit(this::sendCancelNotificationAndClear);
+                        exec.submit(() -> sendCancelNotificationAndClear(portEpoch));
                     } catch (RejectedExecutionException ignored) {
                         // Teardown already shut down the executor.
                     }
                 } else {
-                    sendCancelNotificationAndClear();
+                    sendCancelNotificationAndClear(portEpoch);
                 }
             }
         } finally {
@@ -565,7 +566,12 @@ public class FileSyncManager {
         }
     }
 
-    private void sendCancelNotificationAndClear() {
+    private void sendCancelNotificationAndClear(long expectedPortEpoch) {
+        // The cancel was requested on one port session: if the link was torn down and reopened
+        // before this task ran, the wire now belongs to the new session and must stay untouched.
+        if (serialPort.currentEpoch() != expectedPortEpoch) {
+            return;
+        }
         // Notify the remote peer so it aborts any blocking xmodem.receive() through the CAN
         // signal. Without this, the peer's connection-loss detection stays suppressed while
         // transferBusy is true, so it could only recover via a slow XMODEM timeout.
@@ -577,6 +583,9 @@ public class FileSyncManager {
                         new SyncEvent.LogEvent(
                                 "Failed to send cancel notification to remote: " + e.getMessage()));
             }
+        }
+        if (serialPort.currentEpoch() != expectedPortEpoch) {
+            return;
         }
         // Drop stale transfer bytes so the listener does not misread them; live frames that
         // arrive later are unaffected (framing resync + periodic heartbeats).
@@ -850,12 +859,16 @@ public class FileSyncManager {
             // finished), so there is no transfer to stop and no stray bytes to clean up.
             return;
         }
+        long portEpoch = serialPort.currentEpoch();
         try {
-            protocol.sendTransferCancel();
+            protocol.sendTransferCancel(portEpoch);
         } catch (IOException e) {
             eventBus.post(
                     new SyncEvent.LogEvent(
                             "Failed to stop the preview transfer: " + e.getMessage()));
+        }
+        if (serialPort.currentEpoch() != portEpoch) {
+            return;
         }
         // Drop whatever the aborted transfer left in the buffer so the listener cannot misread it
         // as a command frame; frames that arrive later resync on their own framing.

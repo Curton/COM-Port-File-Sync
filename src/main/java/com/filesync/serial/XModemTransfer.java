@@ -1340,6 +1340,7 @@ public class XModemTransfer {
 
     private boolean sendEOT() throws IOException {
         for (int retry = 0; retry < MAX_RETRIES; retry++) {
+            assertSessionCurrent();
             assertTransferNotInterrupted();
             serialPort.write(EOT);
             if (windowedMode) {
@@ -1409,6 +1410,7 @@ public class XModemTransfer {
      */
     public boolean sendInterleavedFrame(byte[] frame) throws IOException {
         for (int attempt = 0; attempt < MAX_INTERLEAVE_RETRIES; attempt++) {
+            assertSessionCurrent();
             serialPort.write(frame);
             long deadline = System.currentTimeMillis() + INTERLEAVE_ACK_TIMEOUT_MS;
             while (true) {
@@ -1507,6 +1509,19 @@ public class XModemTransfer {
     }
 
     public void sendCancelSignal() throws IOException {
+        assertSessionCurrent();
+        sendCancel();
+    }
+
+    /**
+     * Send the CAN abort signal on behalf of a caller that pinned the port session it started on. A
+     * transfer-in-progress field cannot fence this write on its own (it belongs to whichever
+     * transfer ran last on this reused instance), so the caller passes the epoch explicitly.
+     */
+    public void sendCancelSignal(long expectedSessionEpoch) throws IOException {
+        if (serialPort.currentEpoch() != expectedSessionEpoch) {
+            throw new IOException("Serial session changed since the transfer started");
+        }
         sendCancel();
     }
 
