@@ -106,11 +106,13 @@ public final class DeltaDecoder {
     /** Shared token loop behind both entry points. Returns the reconstructed byte count. */
     private static long decodeCore(Base existing, DataInputStream in, OutputStream out)
             throws IOException {
-        if (in.available() <= 0) {
+        int first = in.read();
+        if (first < 0) {
             throw new IOException("Empty delta stream");
         }
         byte[] magic = new byte[4];
-        in.readFully(magic);
+        magic[0] = (byte) first;
+        in.readFully(magic, 1, 3);
         if (!Arrays.equals(magic, DeltaCodec.MAGIC)) {
             throw new IOException("Invalid delta magic");
         }
@@ -130,8 +132,8 @@ public final class DeltaDecoder {
         byte[] chunk = new byte[CHUNK_SIZE];
         long written = 0;
 
-        while (in.available() > 0) {
-            int tag = in.readUnsignedByte();
+        int tag;
+        while ((tag = in.read()) != -1) {
             if (tag == DeltaCodec.TAG_COPY) {
                 int blockIndex = in.readInt();
                 int length = in.readInt();
@@ -150,6 +152,16 @@ public final class DeltaDecoder {
                                     + " exceeds existing size "
                                     + existing.size());
                 }
+                if (length > sourceSize - written) {
+                    throw new IOException(
+                            "Delta exceeds declared source size "
+                                    + sourceSize
+                                    + " (written "
+                                    + written
+                                    + ", COPY len "
+                                    + length
+                                    + ")");
+                }
                 long done = 0;
                 while (done < length) {
                     int want = (int) Math.min(chunk.length, length - done);
@@ -163,6 +175,16 @@ public final class DeltaDecoder {
                 if (length < 0) {
                     throw new IOException("Negative LITERAL length: " + length);
                 }
+                if (length > sourceSize - written) {
+                    throw new IOException(
+                            "Delta exceeds declared source size "
+                                    + sourceSize
+                                    + " (written "
+                                    + written
+                                    + ", LITERAL len "
+                                    + length
+                                    + ")");
+                }
                 long done = 0;
                 while (done < length) {
                     int want = (int) Math.min(chunk.length, length - done);
@@ -174,6 +196,10 @@ public final class DeltaDecoder {
             } else {
                 throw new IOException("Unknown delta token tag: " + tag);
             }
+        }
+        if (written != sourceSize) {
+            throw new IOException(
+                    "Delta reconstructed " + written + " bytes, expected " + sourceSize);
         }
         return written;
     }

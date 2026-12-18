@@ -7,9 +7,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -19,6 +21,8 @@ import java.nio.file.Path;
 import java.security.DigestOutputStream;
 import java.util.List;
 import java.util.Random;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -179,6 +183,84 @@ class DeltaStreamTransferTest {
                 DataInputStream in =
                         new DataInputStream(
                                 new BufferedInputStream(new FileInputStream(deltaFile.toFile())))) {
+            assertThrows(
+                    IOException.class,
+                    () -> DeltaDecoder.decodeInto(baseRa, in, OutputStream.nullOutputStream()));
+        }
+    }
+
+    @Test
+    void decodeIntoWorksWithGzipInputStream() throws IOException {
+        byte[] base = randomBytes(BLOCK * 8, 71);
+        byte[] source = base.clone();
+        source[BLOCK * 2 + 5] ^= 0x5A;
+        source[BLOCK * 6 + 11] ^= 0x3C;
+
+        Path baseFile = file("base-gzip.bin", base);
+        byte[] delta = DeltaEncoder.encode(source, SignatureUtil.compute("x", base, BLOCK));
+
+        ByteArrayOutputStream gzOut = new ByteArrayOutputStream();
+        try (GZIPOutputStream gz = new GZIPOutputStream(gzOut)) {
+            gz.write(delta);
+        }
+
+        ByteArrayOutputStream rebuilt = new ByteArrayOutputStream();
+        long written;
+        try (RandomAccessFile baseRa = new RandomAccessFile(baseFile.toFile(), "r");
+                DataInputStream in =
+                        new DataInputStream(
+                                new GZIPInputStream(
+                                        new ByteArrayInputStream(gzOut.toByteArray())))) {
+            written = DeltaDecoder.decodeInto(baseRa, in, rebuilt);
+        }
+        assertEquals(source.length, written);
+        assertArrayEquals(source, rebuilt.toByteArray());
+    }
+
+    @Test
+    void decodeIntoWorksWhenStreamReportsZeroAvailable() throws IOException {
+        byte[] base = randomBytes(BLOCK * 4, 81);
+        byte[] source = new byte[base.length + 20];
+        System.arraycopy(base, 0, source, 0, base.length);
+        System.arraycopy(randomBytes(20, 82), 0, source, base.length, 20);
+
+        Path baseFile = file("base-zero-avail.bin", base);
+        byte[] delta = DeltaEncoder.encode(source, SignatureUtil.compute("x", base, BLOCK));
+
+        InputStream zeroAvailableStream =
+                new FilterInputStream(new ByteArrayInputStream(delta)) {
+                    @Override
+                    public int available() {
+                        return 0;
+                    }
+                };
+
+        ByteArrayOutputStream rebuilt = new ByteArrayOutputStream();
+        long written;
+        try (RandomAccessFile baseRa = new RandomAccessFile(baseFile.toFile(), "r");
+                DataInputStream in = new DataInputStream(zeroAvailableStream)) {
+            written = DeltaDecoder.decodeInto(baseRa, in, rebuilt);
+        }
+        assertEquals(source.length, written);
+        assertArrayEquals(source, rebuilt.toByteArray());
+    }
+
+    @Test
+    void decodeIntoRejectsTruncatedDeltaOnTokenBoundary() throws IOException {
+        byte[] base = randomBytes(BLOCK * 3, 91);
+        byte[] source = new byte[base.length + 17];
+        System.arraycopy(base, 0, source, 0, base.length);
+        System.arraycopy(randomBytes(17, 92), 0, source, base.length, 17);
+
+        Path baseFile = file("base-trunc.bin", base);
+        byte[] delta = DeltaEncoder.encode(source, SignatureUtil.compute("x", base, BLOCK));
+        // Header (17) + coalesced COPY token (9); drop the trailing LITERAL token (5 + 17).
+        byte[] truncatedAtTokenBoundary = new byte[17 + 9];
+        System.arraycopy(delta, 0, truncatedAtTokenBoundary, 0, truncatedAtTokenBoundary.length);
+
+        try (RandomAccessFile baseRa = new RandomAccessFile(baseFile.toFile(), "r");
+                DataInputStream in =
+                        new DataInputStream(new ByteArrayInputStream(truncatedAtTokenBoundary))) {
             assertThrows(
                     IOException.class,
                     () -> DeltaDecoder.decodeInto(baseRa, in, OutputStream.nullOutputStream()));

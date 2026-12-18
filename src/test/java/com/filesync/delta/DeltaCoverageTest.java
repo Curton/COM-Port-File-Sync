@@ -229,11 +229,19 @@ class DeltaCoverageTest {
     }
 
     @Test
-    void decode_sourceSizeAboveIntMaxUsesFallbackCapacity() throws IOException {
+    void decode_sourceSizeMismatchThrows() {
+        // Declared sourceSize larger than actual reconstructed bytes (token-boundary truncation).
         long huge = (long) Integer.MAX_VALUE + 5;
-        byte[] d = concat(header(64, huge), literalHeader(0));
-        // An empty literal reconstructs to nothing despite the huge declared sourceSize.
-        assertEquals(0, DeltaDecoder.decode(new byte[0], d).length);
+        byte[] truncated = concat(header(64, huge), literalHeader(0));
+        assertThrows(IOException.class, () -> DeltaDecoder.decode(new byte[0], truncated));
+
+        // Reconstructed COPY bytes exceed declared sourceSize.
+        byte[] excessCopy = concat(header(64, 4), copyToken(0, 8));
+        assertThrows(IOException.class, () -> DeltaDecoder.decode(new byte[64], excessCopy));
+
+        // Reconstructed LITERAL bytes exceed declared sourceSize.
+        byte[] excessLiteral = concat(header(64, 2), literalHeader(4), new byte[] {1, 2, 3, 4});
+        assertThrows(IOException.class, () -> DeltaDecoder.decode(new byte[0], excessLiteral));
     }
 
     @Test
