@@ -164,10 +164,11 @@ class SyncProtocolTransferMd5Test {
                 Files.readAllBytes(tempDir.resolve("big.bin")),
                 "a failed reconstruction must leave the existing file untouched");
         assertTrue(confirmed.isEmpty(), "a failed reconstruction confirms nothing");
-        assertTrue(
-                failures.isEmpty(),
-                "a reconstruction failure means the base is stale, not that the bytes are"
-                        + " corrupt: nothing is reported as a write failure");
+        assertEquals(
+                List.of("big.bin"),
+                failures,
+                "a stale-base reconstruction failure must still be reported as a write failure"
+                        + " so the sender withdraws its optimistic confirmation");
     }
 
     // ========== CMD_FILE_APPEND ==========

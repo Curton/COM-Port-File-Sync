@@ -1265,6 +1265,8 @@ class FileSyncManagerTest {
      * Regression: a recoverable receiver-side rejection of a delta (e.g. MD5 mismatch against a
      * stale base) sends {@code CMD_BASE_STALE} and logs an error, but must keep the listen loop and
      * connection alive instead of escalating to a communication failure and tearing down the link.
+     * The rejected path must also appear in the end-of-session {@code CMD_WRITE_FAILURES} report so
+     * the sender withdraws its optimistic confirmation of the delivery.
      */
     @Test
     void incomingDeltaMd5Mismatch_sendsBaseStaleAndKeepsConnectionAlive() throws Exception {
@@ -1335,6 +1337,16 @@ class FileSyncManagerTest {
                                     > acksBefore,
                     Duration.ofSeconds(5));
             assertTrue(fsm.isConnectionAlive());
+
+            serial.feedLine("[[SYNC:SYNC_COMPLETE]]");
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(
+                                            l ->
+                                                    l.contains("WRITE_FAILURES")
+                                                            && l.contains("doc.txt")),
+                    Duration.ofSeconds(5));
         } finally {
             stopQuietly(fsm);
         }

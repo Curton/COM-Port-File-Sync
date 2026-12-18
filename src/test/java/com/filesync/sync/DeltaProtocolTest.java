@@ -129,8 +129,9 @@ class DeltaProtocolTest {
                 thrown.getMessage().contains("verification failed"),
                 "error must mention verification: " + thrown.getMessage());
         assertTrue(
-                writeFailures.isEmpty(),
-                "stale-base MD5 rejection signals via BASE_STALE rather than writeFailed");
+                writeFailures.contains("big.bin"),
+                "a rejected reconstruction must be reported as a write failure so the sender"
+                        + " withdraws its optimistic confirmation");
         // The base file must be left intact (write happens only after verification).
         assertArrayEquals(base, Files.readAllBytes(existing));
         // The rejection must notify the sender (naming this receiver state) so it does not
@@ -389,8 +390,9 @@ class DeltaProtocolTest {
                 thrown.getMessage().contains("verification failed"),
                 "error must mention verification: " + thrown.getMessage());
         assertTrue(
-                writeFailures.isEmpty(),
-                "stale-base MD5 rejection signals via BASE_STALE rather than writeFailed");
+                writeFailures.contains("app.log"),
+                "a rejected reconstruction must be reported as a write failure so the sender"
+                        + " withdraws its optimistic confirmation");
         assertArrayEquals(base, Files.readAllBytes(existing), "base file must be left intact");
         // The rejection must notify the sender (naming this receiver state) so it does not
         // repeat the same rejected append on every sync.

@@ -1140,6 +1140,7 @@ public class SyncProtocol {
         String actualMd5 = HashUtil.toHex(digest.digest());
         if (sourceMd5 != null && !sourceMd5.isEmpty() && !sourceMd5.equals(actualMd5)) {
             deleteStageQuietly(stageFile);
+            fireWriteFailed(relativePath);
             sendBaseStale(relativePath, existing);
             throw new TransferRejectedException(
                     "Delta reconstruction verification failed for "
@@ -1478,6 +1479,7 @@ public class SyncProtocol {
 
         String actualMd5 = HashUtil.md5Hex(reconstructed);
         if (finalMd5 != null && !finalMd5.isEmpty() && !finalMd5.equals(actualMd5)) {
+            fireWriteFailed(relativePath);
             sendBaseStale(relativePath, existing);
             throw new TransferRejectedException(
                     "Append reconstruction verification failed for "
