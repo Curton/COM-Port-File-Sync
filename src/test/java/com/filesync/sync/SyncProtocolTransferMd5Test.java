@@ -171,6 +171,53 @@ class SyncProtocolTransferMd5Test {
                         + " so the sender withdraws its optimistic confirmation");
     }
 
+    @Test
+    void receiveFileDelta_manifestMd5Mismatch_rejectsBeforeWriteAndReportsFailure()
+            throws IOException {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        SyncProtocol protocol = new SyncProtocol(serial);
+
+        byte[] base = randomBytes(BLOCK * 2, 6);
+        byte[] source = base.clone();
+        source[10] = (byte) ~source[10];
+        byte[] delta = DeltaEncoder.encode(source, SignatureUtil.compute("big.bin", base, BLOCK));
+        serial.feedBytes(feed(delta));
+        Files.write(tempDir.resolve("big.bin"), base);
+
+        List<String> confirmed = recordConfirmations(protocol);
+        List<String> failures = recordFailures(protocol);
+
+        // The raw sourceMd5 proves the reconstruction, but the announced manifest md5 describes
+        // another version of the file (the sender edited it after the preview hashed it):
+        // recording that hash as the confirmed base would turn the sender's next edit into a
+        // false conflict.
+        assertThrows(
+                ManifestMismatchException.class,
+                () ->
+                        protocol.receiveFileDelta(
+                                tempDir.toFile(),
+                                "big.bin",
+                                delta.length,
+                                false,
+                                12345L,
+                                source.length,
+                                HashUtil.md5Hex(source),
+                                FileChangeDetector.manifestMd5(
+                                        "other"
+                                                .getBytes(
+                                                        java.nio.charset.StandardCharsets.UTF_8))));
+        assertArrayEquals(
+                base,
+                Files.readAllBytes(tempDir.resolve("big.bin")),
+                "a rejected delta must leave the existing file untouched");
+        assertTrue(confirmed.isEmpty(), "a rejected delta confirms nothing");
+        assertEquals(
+                List.of("big.bin"),
+                failures,
+                "the mismatch must be reported as a write failure so the sender withdraws its"
+                        + " optimistic confirmation");
+    }
+
     // ========== CMD_FILE_APPEND ==========
 
     @Test
@@ -205,6 +252,54 @@ class SyncProtocolTransferMd5Test {
                 List.of("app.log:" + manifestMd5 + ":" + full.length),
                 confirmed,
                 "the append path confirms from the header's manifest md5");
+    }
+
+    @Test
+    void receiveFileAppend_manifestMd5Mismatch_rejectsBeforeWriteAndReportsFailure()
+            throws IOException {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        SyncProtocol protocol = new SyncProtocol(serial);
+
+        byte[] base = randomBytes(200, 9);
+        byte[] tail = randomBytes(30, 10);
+        byte[] full = new byte[base.length + tail.length];
+        System.arraycopy(base, 0, full, 0, base.length);
+        System.arraycopy(tail, 0, full, base.length, tail.length);
+        serial.feedBytes(feed(tail));
+        Files.write(tempDir.resolve("app.log"), base);
+
+        List<String> confirmed = recordConfirmations(protocol);
+        List<String> failures = recordFailures(protocol);
+
+        // The raw finalMd5 proves the reconstruction, but the announced manifest md5 describes
+        // another version of the file: the append must be rejected, not written and confirmed
+        // under a hash the receiver's bytes do not reproduce.
+        assertThrows(
+                ManifestMismatchException.class,
+                () ->
+                        protocol.receiveFileAppend(
+                                tempDir.toFile(),
+                                "app.log",
+                                tail.length,
+                                false,
+                                12345L,
+                                base.length,
+                                full.length,
+                                HashUtil.md5Hex(full),
+                                FileChangeDetector.manifestMd5(
+                                        "other"
+                                                .getBytes(
+                                                        java.nio.charset.StandardCharsets.UTF_8))));
+        assertArrayEquals(
+                base,
+                Files.readAllBytes(tempDir.resolve("app.log")),
+                "a rejected append must leave the existing file untouched");
+        assertTrue(confirmed.isEmpty(), "a rejected append confirms nothing");
+        assertEquals(
+                List.of("app.log"),
+                failures,
+                "the mismatch must be reported as a write failure so the sender withdraws its"
+                        + " optimistic confirmation");
     }
 
     // ========== harness ==========

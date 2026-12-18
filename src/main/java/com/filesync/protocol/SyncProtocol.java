@@ -1051,8 +1051,8 @@ public class SyncProtocol {
      * Sender side: send a delta-encoded file. The {@code delta} bytes are compressed if beneficial.
      * The {@code sourceMd5} is forwarded so the receiver can verify its reconstruction; {@code
      * sourceSize} lets the receiver pre-size the output buffer. The {@code manifestMd5} is the
-     * sender's manifest hash of the full source — the reconstruction already proves byte equality
-     * against {@code sourceMd5}, so the receiver only records it as the path's confirmed state.
+     * sender's manifest hash of the full source, recorded by the receiver as the path's confirmed
+     * state; the receiver verifies it against the reconstructed bytes before writing.
      *
      * <p>The handshake is retried per the shared recovery contract of {@link
      * #sendWithHandshakeRetry}.
@@ -1117,7 +1117,9 @@ public class SyncProtocol {
      * @param sourceSize sender's total source byte length (informational)
      * @param sourceMd5 sender's MD5 of the source, for reconstruction verification
      * @param manifestMd5 sender's manifest md5 of the source, recorded as the confirmed state on
-     *     success (no additional verification: a matching sourceMd5 already proves byte equality)
+     *     success; a non-empty value must match the reconstructed bytes, otherwise the transfer is
+     *     rejected as a {@link ManifestMismatchException} (the sender's file changed after the
+     *     preview hashed it, so recording that hash would poison the next conflict arbitration)
      */
     public void receiveFileDelta(
             File baseDir,
@@ -1201,6 +1203,39 @@ public class SyncProtocol {
                             + ", got "
                             + actualMd5
                             + ")");
+        }
+
+        // The announced manifest md5 is recorded as this path's confirmed base state, so it must
+        // describe the bytes actually reconstructed. A sender file edited between the preview
+        // that hashed it and this transfer ships newer bytes under the preview's stale hash; if
+        // that hash were confirmed, the receiver's copy would stop matching the base and the
+        // sender's next one-sided edit would be arbitrated as a CONFLICT.
+        if (manifestMd5 != null && !manifestMd5.isEmpty()) {
+            String actualManifestMd5;
+            try {
+                actualManifestMd5 = FileChangeDetector.calculateMD5(stageFile);
+            } catch (IOException e) {
+                deleteStageQuietly(stageFile);
+                fireWriteFailed(relativePath);
+                throw new TransferRejectedException(
+                        "Cannot verify delta reconstruction for "
+                                + relativePath
+                                + ": "
+                                + e.getMessage(),
+                        e);
+            }
+            if (!manifestMd5.equals(actualManifestMd5)) {
+                deleteStageQuietly(stageFile);
+                fireWriteFailed(relativePath);
+                throw new ManifestMismatchException(
+                        "Delta manifest md5 mismatch for "
+                                + relativePath
+                                + " (announced "
+                                + manifestMd5
+                                + ", reconstructed "
+                                + actualManifestMd5
+                                + ")");
+            }
         }
 
         // Stamp before the move so the timestamp survives the rename into the target's place.
@@ -1309,7 +1344,8 @@ public class SyncProtocol {
      * @param finalSize sender's total file length after the append
      * @param finalMd5 sender's raw MD5 of the full file, for reconstruction verification
      * @param manifestMd5 sender's manifest md5 of the full file, recorded as the confirmed state on
-     *     success (no additional verification: a matching finalMd5 already proves byte equality)
+     *     success; a non-empty value must match the reconstructed bytes, otherwise the transfer is
+     *     rejected as a {@link ManifestMismatchException}
      */
     public void receiveFileAppend(
             File baseDir,
@@ -1426,8 +1462,9 @@ public class SyncProtocol {
 
     /**
      * Apply a fully received append tail: verify the existing file still has the announced {@code
-     * baseSize}, concatenate, verify the full content against the sender's raw {@code finalMd5},
-     * and write the result. Shared by the buffered and staged receive paths.
+     * baseSize}, concatenate, verify the full content against the sender's raw {@code finalMd5} and
+     * announced {@code manifestMd5}, and write the result. Shared by the buffered and staged
+     * receive paths.
      */
     private void applyReceivedAppend(
             File existing,
@@ -1540,6 +1577,25 @@ public class SyncProtocol {
                             + ", got "
                             + actualMd5
                             + ")");
+        }
+
+        // The announced manifest md5 becomes this path's confirmed base state, so it must match
+        // the bytes actually reconstructed: a sender file edited between the preview that hashed
+        // it and this transfer would otherwise record a stale hash and turn the sender's next
+        // one-sided edit into a false CONFLICT.
+        if (manifestMd5 != null && !manifestMd5.isEmpty()) {
+            String actualManifestMd5 = FileChangeDetector.manifestMd5(reconstructed);
+            if (!manifestMd5.equals(actualManifestMd5)) {
+                fireWriteFailed(relativePath);
+                throw new ManifestMismatchException(
+                        "Append manifest md5 mismatch for "
+                                + relativePath
+                                + " (announced "
+                                + manifestMd5
+                                + ", reconstructed "
+                                + actualManifestMd5
+                                + ")");
+            }
         }
 
         try (FileOutputStream fos = new FileOutputStream(existing)) {
