@@ -3,10 +3,15 @@ package com.filesync.ui;
 import com.filesync.sync.FileSyncManager;
 import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.UnsupportedFlavorException;
+import java.awt.dnd.DropTarget;
+import java.awt.dnd.DropTargetAdapter;
+import java.awt.dnd.DropTargetDropEvent;
+import java.awt.dnd.DropTargetEvent;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.TooManyListenersException;
 import javax.swing.JComponent;
 import javax.swing.JProgressBar;
 import javax.swing.SwingUtilities;
@@ -89,6 +94,44 @@ public class DragDropController {
                         return handleDroppedFiles(droppedFiles);
                     }
                 });
+        installDragExitHintReset(dropTarget.getDropTarget());
+    }
+
+    /**
+     * Restores the progress-bar text when a drag leaves the component without a drop.
+     *
+     * <p>A {@link TransferHandler} is consulted on drag-enter/over ({@link
+     * TransferHandler#canImport}) and on drop ({@link TransferHandler#importData}) only; Swing
+     * never tells it that the drag left the component (pointer dragged out of the window, Escape
+     * pressed, drag cancelled), so the hint armed by {@code canImport} would stay on the progress
+     * bar forever. {@code setTransferHandler} installs Swing's {@code SwingDropTarget}, whose
+     * {@code addDropTargetListener} accepts extra listeners next to the handler's own one and
+     * multicasts {@code dragExit} to them.
+     *
+     * <p>Package-private and parameterized so the hook can be tested with a stand-in target:
+     * headless runs (including the test JVM) never create a real {@code DropTarget}.
+     */
+    void installDragExitHintReset(DropTarget target) {
+        if (target == null) {
+            return;
+        }
+        try {
+            target.addDropTargetListener(
+                    new DropTargetAdapter() {
+                        @Override
+                        public void dragExit(DropTargetEvent dte) {
+                            clearDropHint();
+                        }
+
+                        @Override
+                        public void drop(DropTargetDropEvent dtde) {
+                            // Swing also dispatches the drop to extra listeners; importData has
+                            // already cleared the hint by then.
+                        }
+                    });
+        } catch (TooManyListenersException ex) {
+            logController.log("Cannot clear drop hint on drag exit: " + ex.getMessage());
+        }
     }
 
     /**

@@ -2,12 +2,16 @@ package com.filesync.ui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 import com.filesync.config.SettingsManager;
 import com.filesync.serial.SerialPortManager;
 import com.filesync.sync.FileSyncManager;
 import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.Transferable;
+import java.awt.dnd.DropTarget;
+import java.awt.dnd.DropTargetListener;
 import java.io.File;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -19,6 +23,7 @@ import javax.swing.SwingUtilities;
 import javax.swing.TransferHandler;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.mockito.ArgumentCaptor;
 
 /**
  * The drop callback runs on the event dispatch thread, so it must never touch the dropped paths: a
@@ -87,6 +92,42 @@ class DragDropControllerTest {
                 "Ready",
                 components.getProgressBar().getString(),
                 "a finished drop must not leave the drop hint on the progress bar");
+    }
+
+    @Test
+    @Timeout(30)
+    void aDragLeavingWithoutDroppingRestoresTheProgressBarText() throws Exception {
+        BlockingDropSyncManager syncManager = new BlockingDropSyncManager();
+        JPanel panel = new JPanel();
+        MainFrameComponents components = new MainFrameComponents();
+        DragDropController controller = controller(panel, components, syncManager);
+        controller.setupDragAndDrop();
+        TransferHandler handler = panel.getTransferHandler();
+        TransferHandler.TransferSupport support = support(panel, new File("dropped.txt"));
+        components.getProgressBar().setString("Ready");
+
+        // Headless runs never create a real DropTarget on the component, so wire the drag-exit
+        // hook to a stand-in and drive the cancelled-drag path through the registered listener.
+        DropTarget dropTarget = mock(DropTarget.class);
+        controller.installDragExitHintReset(dropTarget);
+        ArgumentCaptor<DropTargetListener> listener =
+                ArgumentCaptor.forClass(DropTargetListener.class);
+        verify(dropTarget).addDropTargetListener(listener.capture());
+
+        SwingUtilities.invokeAndWait(() -> handler.canImport(support));
+        // The hint transitions are marshaled to the EDT; one more round trip flushes them.
+        SwingUtilities.invokeAndWait(() -> {});
+        assertEquals(
+                "Drop files or folders to send to remote",
+                components.getProgressBar().getString(),
+                "dragging files over the window must show the drop hint");
+
+        SwingUtilities.invokeAndWait(() -> listener.getValue().dragExit(null));
+        SwingUtilities.invokeAndWait(() -> {});
+        assertEquals(
+                "Ready",
+                components.getProgressBar().getString(),
+                "a drag leaving the window without a drop must restore the progress bar text");
     }
 
     private DragDropController controller(JPanel panel, BlockingDropSyncManager syncManager) {
