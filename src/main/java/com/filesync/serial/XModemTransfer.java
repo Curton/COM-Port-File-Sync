@@ -322,7 +322,13 @@ public class XModemTransfer {
 
         // Clear any extra 'C' characters that may have been sent by receiver during handshake
         // This prevents reading stale 'C' when waiting for ACK after first block
-        drainExtraHandshakeChars();
+        if (!drainExtraHandshakeChars()) {
+            if (cancelSignalled) {
+                reportCancelled("Transfer cancelled by receiver");
+            }
+            sendCancelIfSessionCurrent();
+            return false;
+        }
 
         // Initialize transfer tracking
         transferStartTime = System.currentTimeMillis();
@@ -1168,7 +1174,7 @@ public class XModemTransfer {
      * conservative pause for the rest of the connection. The drain loop itself always runs: bytes
      * already buffered when the handshake completed are cleared either way.
      */
-    private void drainExtraHandshakeChars() throws IOException {
+    private boolean drainExtraHandshakeChars() throws IOException {
         if (!fastDrainArmed) {
             // Small delay to let any in-flight 'C' chars arrive
             try {
@@ -1185,11 +1191,16 @@ public class XModemTransfer {
             assertSessionCurrent();
             assertTransferNotInterrupted();
             int b = readBufferedByteConsumingFrames();
+            if (b == CAN || cancelSignalled) {
+                cancelSignalled = true;
+                return false;
+            }
             if (b >= 0 && b != C && b != NAK) {
                 // Unexpected byte, stop draining
                 break;
             }
         }
+        return !cancelSignalled;
     }
 
     private boolean initiateReceive() throws IOException {
@@ -1296,6 +1307,10 @@ public class XModemTransfer {
             // would leave a de-bracketed line that desynchronizes every later response read.
             while (serialPort.available() > 0) {
                 int stale = readBufferedByteConsumingFrames();
+                if (stale == CAN || cancelSignalled) {
+                    cancelSignalled = true;
+                    return false;
+                }
                 if (stale >= 0 && stale != C && stale != NAK) {
                     break; // Unexpected byte, stop draining
                 }

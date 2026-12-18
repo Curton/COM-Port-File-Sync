@@ -712,6 +712,137 @@ class XModemTransferTest {
     }
 
     @Test
+    @Timeout(3)
+    void sendAbortsBeforeFirstBlockWhenHandshakeDrainSeesCan() throws IOException {
+        byte[] input = {XModemTransfer.C, XModemTransfer.CAN};
+        RecordingTestSerialPortManager serialPort = new RecordingTestSerialPortManager(input);
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        assertFalse(transfer.send(new byte[128]), "CAN during handshake drain must abort");
+        assertTrue(transfer.wasCancelSignalled(), "CAN during handshake drain is a peer cancel");
+        assertEquals(
+                0,
+                countDataPackets(serialPort.getWrites()),
+                "must not transmit data blocks after CAN was drained");
+    }
+
+    @Test
+    @Timeout(3)
+    void sendAbortsBeforeFirstBlockWhenHandshakeDrainConsumesCancelFrame() throws IOException {
+        ByteArrayOutputStream input = new ByteArrayOutputStream();
+        input.write(XModemTransfer.C);
+        input.writeBytes("[[SYNC:CANCEL]]\n".getBytes(StandardCharsets.UTF_8));
+        RecordingTestSerialPortManager serialPort =
+                new RecordingTestSerialPortManager(input.toByteArray());
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+        transfer.setInterleavedFrameClassifier(
+                line ->
+                        line.contains("CANCEL")
+                                ? XModemTransfer.InterleavedFrameOutcome.CANCEL
+                                : XModemTransfer.InterleavedFrameOutcome.HANDLED);
+
+        assertFalse(
+                transfer.send(new byte[128]),
+                "interleaved CMD_CANCEL during handshake drain must abort");
+        assertTrue(
+                transfer.wasCancelSignalled(),
+                "CMD_CANCEL during handshake drain must set cancelSignalled");
+        assertEquals(
+                0,
+                countDataPackets(serialPort.getWrites()),
+                "must not transmit data blocks after CMD_CANCEL was drained");
+    }
+
+    @Test
+    @Timeout(3)
+    void windowedSendAbortsBeforeWritingWindowWhenHandshakeDrainSeesCanOrCancelFrame()
+            throws IOException {
+        // Case 1: raw CAN right after 'W' handshake offer
+        RecordingTestSerialPortManager canPort =
+                new RecordingTestSerialPortManager(
+                        new byte[] {XModemTransfer.WINDOWED, XModemTransfer.CAN});
+        XModemTransfer canTransfer = new XModemTransfer(canPort);
+
+        assertFalse(canTransfer.send(new byte[4096]), "CAN after 'W' must abort windowed send");
+        assertTrue(canTransfer.wasCancelSignalled(), "CAN after 'W' is a peer cancel");
+        assertEquals(
+                0,
+                countDataPackets(canPort.getWrites()),
+                "windowed send must not write a window after CAN in handshake drain");
+
+        // Case 2: interleaved CMD_CANCEL right after 'W' handshake offer
+        ByteArrayOutputStream frameInput = new ByteArrayOutputStream();
+        frameInput.write(XModemTransfer.WINDOWED);
+        frameInput.writeBytes("[[SYNC:CANCEL]]\n".getBytes(StandardCharsets.UTF_8));
+        RecordingTestSerialPortManager framePort =
+                new RecordingTestSerialPortManager(frameInput.toByteArray());
+        XModemTransfer frameTransfer = new XModemTransfer(framePort);
+        frameTransfer.setInterleavedFrameClassifier(
+                line ->
+                        line.contains("CANCEL")
+                                ? XModemTransfer.InterleavedFrameOutcome.CANCEL
+                                : XModemTransfer.InterleavedFrameOutcome.HANDLED);
+
+        assertFalse(
+                frameTransfer.send(new byte[4096]),
+                "CMD_CANCEL after 'W' must abort windowed send");
+        assertTrue(frameTransfer.wasCancelSignalled(), "CMD_CANCEL after 'W' is a peer cancel");
+        assertEquals(
+                0,
+                countDataPackets(framePort.getWrites()),
+                "windowed send must not write a window after CMD_CANCEL in handshake drain");
+    }
+
+    @Test
+    @Timeout(3)
+    void classicSendAbortsBeforeNextBlockWhenPreSendDrainSeesCan() throws IOException {
+        // 4200 bytes = 1x 4K block + 1x 128B block. After block 1 is written, receiver ACKs block 1
+        // and immediately cancels with a single CAN that lands in block 2's pre-send drain.
+        StagedSerialPortManager serialPort =
+                new StagedSerialPortManager(
+                        new byte[] {XModemTransfer.C},
+                        List.of(new Stage(1, new byte[] {XModemTransfer.ACK, XModemTransfer.CAN})));
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+
+        assertFalse(
+                transfer.send(new byte[4200]), "CAN in sendBlock pre-send drain must abort send");
+        assertTrue(transfer.wasCancelSignalled(), "CAN in sendBlock pre-send drain is a cancel");
+        assertEquals(
+                1,
+                countDataPackets(serialPort.getWrites()),
+                "block 2 must not be transmitted after CAN is seen in pre-send drain");
+    }
+
+    @Test
+    @Timeout(3)
+    void classicSendAbortsBeforeNextBlockWhenPreSendDrainConsumesCancelFrame() throws IOException {
+        ByteArrayOutputStream afterBlock1 = new ByteArrayOutputStream();
+        afterBlock1.write(XModemTransfer.ACK);
+        afterBlock1.writeBytes("[[SYNC:CANCEL]]\n".getBytes(StandardCharsets.UTF_8));
+        StagedSerialPortManager serialPort =
+                new StagedSerialPortManager(
+                        new byte[] {XModemTransfer.C},
+                        List.of(new Stage(1, afterBlock1.toByteArray())));
+        XModemTransfer transfer = new XModemTransfer(serialPort);
+        transfer.setInterleavedFrameClassifier(
+                line ->
+                        line.contains("CANCEL")
+                                ? XModemTransfer.InterleavedFrameOutcome.CANCEL
+                                : XModemTransfer.InterleavedFrameOutcome.HANDLED);
+
+        assertFalse(
+                transfer.send(new byte[4200]),
+                "interleaved CMD_CANCEL in sendBlock pre-send drain must abort send");
+        assertTrue(
+                transfer.wasCancelSignalled(),
+                "CMD_CANCEL in sendBlock pre-send drain must set cancelSignalled");
+        assertEquals(
+                1,
+                countDataPackets(serialPort.getWrites()),
+                "block 2 must not be transmitted after CMD_CANCEL is consumed in pre-send drain");
+    }
+
+    @Test
     void sendInterleavedFrameConsumesReceiverOriginatedFrameBeforeItsOwnAck() throws IOException {
         // Both ends interleave around the same boundary: the peer's fire-and-forget frame arrives
         // while this side waits for the bare ACK of its own interleaved frame.
