@@ -140,6 +140,133 @@ class ConnectionSingleFlightTest {
     }
 
     @Test
+    @Timeout(30)
+    void aLateConnectedResultAfterDisconnectDoesNotRestoreConnectedUi() throws Exception {
+        CountingSerialPortManager serialPort = new CountingSerialPortManager();
+        serialPort.blockOpens = false;
+        CountingFileSyncManager syncManager = new CountingFileSyncManager(serialPort);
+        syncManager.blockWaiter = true;
+        syncManager.waiterResult = true;
+        MainFrameComponents components = new MainFrameComponents();
+        components.getPortComboBox().addItem("COM1");
+        components.getPortComboBox().setSelectedIndex(0);
+        MainFrameState state = new MainFrameState();
+        ConnectionController controller =
+                createConnectionController(components, serialPort, syncManager, state);
+        controller.initEventHandlers(() -> {});
+
+        SwingUtilities.invokeAndWait(() -> components.getConnectButton().doClick());
+        assertTrue(
+                syncManager.waiterEntered.await(5, TimeUnit.SECONDS),
+                "the port must open and the connection waiter must start");
+
+        // The user disconnects while the waiter is still parked; teardown runs to completion.
+        SwingUtilities.invokeAndWait(() -> components.getConnectButton().doClick());
+        assertTrue(
+                syncManager.firstDisconnectEntered.await(5, TimeUnit.SECONDS),
+                "the click must start disconnecting");
+        syncManager.releaseDisconnect.countDown();
+        long deadline = System.currentTimeMillis() + 5000;
+        while (state.getPhase() != MainFrameState.ConnectionPhase.IDLE
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertEquals(
+                MainFrameState.ConnectionPhase.IDLE,
+                state.getPhase(),
+                "the disconnect must finish before the late callback arrives");
+
+        // The peer answers just too late: the waiter reports success after the teardown.
+        syncManager.releaseWaiter.countDown();
+        assertTrue(
+                syncManager.waiterReturned.await(5, TimeUnit.SECONDS),
+                "the connection waiter must return");
+        Thread.sleep(200);
+        SwingUtilities.invokeAndWait(() -> {});
+
+        AtomicReference<String> label = new AtomicReference<>();
+        AtomicReference<String> status = new AtomicReference<>();
+        AtomicReference<Boolean> enabled = new AtomicReference<>();
+        SwingUtilities.invokeAndWait(
+                () -> {
+                    label.set(components.getConnectButton().getText());
+                    status.set(components.getStatusLabel().getText());
+                    enabled.set(components.getConnectButton().isEnabled());
+                });
+        assertEquals(
+                MainFrameState.ConnectionPhase.IDLE, state.getPhase(), "the phase must stay idle");
+        assertEquals(
+                "Connect",
+                label.get(),
+                "a late success callback must not flip the button back to Disconnect");
+        assertEquals(
+                "Disconnected",
+                status.get(),
+                "a late success callback must not repaint the status label as Connected");
+        assertTrue(enabled.get(), "the connect button must remain clickable");
+    }
+
+    @Test
+    @Timeout(30)
+    void aLateSuccessFromAnAbandonedAttemptDoesNotOverrideANewerAttempt() throws Exception {
+        CountingSerialPortManager serialPort = new CountingSerialPortManager();
+        serialPort.blockOpens = false;
+        CountingFileSyncManager syncManager = new CountingFileSyncManager(serialPort);
+        syncManager.blockWaiter = true;
+        syncManager.waiterResult = true;
+        syncManager.blockSecondWaiter = true;
+        MainFrameComponents components = new MainFrameComponents();
+        components.getPortComboBox().addItem("COM1");
+        components.getPortComboBox().setSelectedIndex(0);
+        MainFrameState state = new MainFrameState();
+        ConnectionController controller =
+                createConnectionController(components, serialPort, syncManager, state);
+        controller.initEventHandlers(() -> {});
+
+        SwingUtilities.invokeAndWait(() -> components.getConnectButton().doClick());
+        assertTrue(
+                syncManager.waiterEntered.await(5, TimeUnit.SECONDS),
+                "the first attempt must reach its connection waiter");
+        SwingUtilities.invokeAndWait(() -> components.getConnectButton().doClick());
+        assertTrue(
+                syncManager.firstDisconnectEntered.await(5, TimeUnit.SECONDS),
+                "the click must start disconnecting");
+        syncManager.releaseDisconnect.countDown();
+        long deadline = System.currentTimeMillis() + 5000;
+        while (state.getPhase() != MainFrameState.ConnectionPhase.IDLE
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertEquals(MainFrameState.ConnectionPhase.IDLE, state.getPhase());
+
+        // The user reconnects; the new attempt reaches its own waiter.
+        SwingUtilities.invokeAndWait(() -> components.getConnectButton().doClick());
+        assertTrue(
+                syncManager.secondWaiterEntered.await(5, TimeUnit.SECONDS),
+                "the second attempt must reach its connection waiter");
+        try {
+            // The old attempt's waiter reports success now. It must not repaint the UI as
+            // connected: this session has not finished its own handshake yet.
+            syncManager.releaseWaiter.countDown();
+            assertTrue(syncManager.waiterReturned.await(5, TimeUnit.SECONDS));
+            Thread.sleep(200);
+            SwingUtilities.invokeAndWait(() -> {});
+            AtomicReference<String> status = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(() -> status.set(components.getStatusLabel().getText()));
+            assertEquals(
+                    "Connecting...",
+                    status.get(),
+                    "a late callback from the abandoned attempt must not mark the new one connected");
+            assertEquals(
+                    MainFrameState.ConnectionPhase.CONNECTED,
+                    state.getPhase(),
+                    "the phase must stay with the new attempt");
+        } finally {
+            syncManager.releaseSecondWaiter.countDown();
+        }
+    }
+
+    @Test
     @Timeout(15)
     void aStalledTeardownDoesNotStrandTheUiInDisconnecting() throws Exception {
         CountingSerialPortManager serialPort = new CountingSerialPortManager();
@@ -252,11 +379,17 @@ class ConnectionSingleFlightTest {
         final CountDownLatch secondDisconnectEntered = new CountDownLatch(1);
         final CountDownLatch stopListeningEntered = new CountDownLatch(1);
         final CountDownLatch waiterEntered = new CountDownLatch(1);
+        final CountDownLatch waiterReturned = new CountDownLatch(1);
+        final CountDownLatch secondWaiterEntered = new CountDownLatch(1);
         final CountDownLatch releaseDisconnect = new CountDownLatch(1);
         final CountDownLatch releaseWaiter = new CountDownLatch(1);
+        final CountDownLatch releaseSecondWaiter = new CountDownLatch(1);
         volatile boolean blockDisconnect = true;
         volatile boolean blockWaiter = false;
+        volatile boolean blockSecondWaiter = false;
         volatile boolean waiterResult = false;
+        volatile boolean secondWaiterResult = false;
+        final AtomicInteger waiterCalls = new AtomicInteger();
 
         CountingFileSyncManager(SerialPortManager serialPort) {
             super(serialPort, new SettingsManager(true));
@@ -286,10 +419,18 @@ class ConnectionSingleFlightTest {
 
         @Override
         public boolean waitForConnection(long timeoutMs) {
+            if (waiterCalls.incrementAndGet() > 1) {
+                secondWaiterEntered.countDown();
+                if (blockSecondWaiter) {
+                    awaitRelease(releaseSecondWaiter);
+                }
+                return secondWaiterResult;
+            }
             waiterEntered.countDown();
             if (blockWaiter) {
                 awaitRelease(releaseWaiter);
             }
+            waiterReturned.countDown();
             return waiterResult;
         }
 

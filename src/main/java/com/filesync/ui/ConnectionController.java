@@ -52,6 +52,12 @@ public class ConnectionController {
     /** Identifies the current teardown so a late watchdog/completion cannot reset a newer one. */
     private final AtomicLong disconnectAttempt = new AtomicLong();
 
+    /**
+     * Identifies the current connection attempt so a late connection-waiter result from an
+     * abandoned attempt cannot repaint the UI as connected or tear down a newer session.
+     */
+    private final AtomicLong connectAttempt = new AtomicLong();
+
     private ScheduledExecutorService portPoller;
 
     public ConnectionController(
@@ -287,6 +293,7 @@ public class ConnectionController {
         // Opening the port sleeps between its attempts and calls into the native driver, so it
         // must not run on the event dispatch thread. The connecting state is shown up front and
         // restored if the open fails.
+        long attempt = connectAttempt.incrementAndGet();
         applyConnectingState();
         Thread openThread =
                 new Thread(
@@ -295,9 +302,9 @@ public class ConnectionController {
                             SwingUtilities.invokeLater(
                                     () -> {
                                         if (opened) {
-                                            onPortOpened(selectedPort);
+                                            onPortOpened(selectedPort, attempt);
                                         } else {
-                                            onPortOpenFailed(selectedPort);
+                                            onPortOpenFailed(selectedPort, attempt);
                                         }
                                     });
                         },
@@ -326,7 +333,11 @@ public class ConnectionController {
         components.getDirectionButton().setEnabled(enabled);
     }
 
-    private void onPortOpened(String selectedPort) {
+    private void onPortOpened(String selectedPort, long attempt) {
+        if (attempt != connectAttempt.get()) {
+            // A newer connection attempt owns the port manager now; do not disturb it.
+            return;
+        }
         if (state.getPhase() != MainFrameState.ConnectionPhase.CONNECTING) {
             // The attempt was abandoned while the port was opening; do not leave it open.
             serialPort.close();
@@ -352,42 +363,49 @@ public class ConnectionController {
                                     syncManager.waitForConnection(
                                             FileSyncManager.getInitialConnectTimeoutMs());
                             SwingUtilities.invokeLater(
-                                    () -> {
-                                        if (connected) {
-                                            components.applyConnectedUi();
-                                            updateSyncButtonState.run();
-                                            logController.log("Connected to " + selectedPort);
-                                        } else {
-                                            if (state.getPhase()
-                                                    != MainFrameState.ConnectionPhase.CONNECTED) {
-                                                // The user already disconnected: that teardown
-                                                // owns the link, so this timeout must not stop
-                                                // the listener and close the port underneath it.
-                                                return;
-                                            }
-                                            syncManager.stopListening();
-                                            serialPort.close();
-                                            state.setConnected(false);
-                                            components.applyDisconnectedUi(Color.RED);
-                                            updateSyncButtonState.run();
-                                            if (!syncManager.wasManuallyDisconnected()) {
-                                                logController.log(
-                                                        "Connection timeout - other side not responding");
-                                                JOptionPane.showMessageDialog(
-                                                        owner,
-                                                        "Connection timeout - other side not responding",
-                                                        "Connection Error",
-                                                        JOptionPane.ERROR_MESSAGE);
-                                            }
-                                        }
-                                    });
+                                    () ->
+                                            onConnectionWaitFinished(
+                                                    selectedPort, attempt, connected));
                         },
                         "ConnectionWaiter");
         connectThread.setDaemon(true);
         connectThread.start();
     }
 
-    private void onPortOpenFailed(String selectedPort) {
+    private void onConnectionWaitFinished(String selectedPort, long attempt, boolean connected) {
+        if (attempt != connectAttempt.get()
+                || state.getPhase() != MainFrameState.ConnectionPhase.CONNECTED) {
+            // The user already disconnected (or a newer attempt replaced this one): that teardown
+            // owns the link, so this late result - success or timeout - must not repaint the UI as
+            // connected or stop the listener and close the port underneath the newer session.
+            return;
+        }
+        if (connected) {
+            components.applyConnectedUi();
+            updateSyncButtonState.run();
+            logController.log("Connected to " + selectedPort);
+            return;
+        }
+        syncManager.stopListening();
+        serialPort.close();
+        state.setConnected(false);
+        components.applyDisconnectedUi(Color.RED);
+        updateSyncButtonState.run();
+        if (!syncManager.wasManuallyDisconnected()) {
+            logController.log("Connection timeout - other side not responding");
+            JOptionPane.showMessageDialog(
+                    owner,
+                    "Connection timeout - other side not responding",
+                    "Connection Error",
+                    JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void onPortOpenFailed(String selectedPort, long attempt) {
+        if (attempt != connectAttempt.get()) {
+            // A newer connection attempt owns the UI now; this failure is stale.
+            return;
+        }
         state.setConnected(false);
         components.applyDisconnectedUi(Color.RED);
         // The sync controls follow connection state, so let the authoritative method decide
