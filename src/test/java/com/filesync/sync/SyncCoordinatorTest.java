@@ -1129,7 +1129,8 @@ class SyncCoordinatorTest {
                         .anyMatch(
                                 e ->
                                         e instanceof SyncEvent.ErrorEvent err
-                                                && err.getMessage().contains("Invalid path rejected")),
+                                                && err.getMessage()
+                                                        .contains("Invalid path rejected")),
                 "the rejection must be reported to the user");
     }
 

@@ -345,9 +345,7 @@ class DeltaSyncCoordinatorTest {
         when(msg.getParamAsBoolean(2)).thenReturn(false);
         when(msg.getParams())
                 .thenReturn(
-                        new String[] {
-                            "../escape.bin", "50", "false", "100", "1024", "abc", "def"
-                        });
+                        new String[] {"../escape.bin", "50", "false", "100", "1024", "abc", "def"});
 
         SyncCoordinator coordinator = createCoordinator();
         coordinator.handleIncomingFileDelta(msg);
@@ -371,7 +369,8 @@ class DeltaSyncCoordinatorTest {
                         argThat(
                                 e ->
                                         e instanceof SyncEvent.ErrorEvent err
-                                                && err.getMessage().contains("Invalid path rejected")));
+                                                && err.getMessage()
+                                                        .contains("Invalid path rejected")));
     }
 
     // ========== sender: performSync delta decision ==========
@@ -1276,7 +1275,8 @@ class DeltaSyncCoordinatorTest {
                         argThat(
                                 e ->
                                         e instanceof SyncEvent.ErrorEvent err
-                                                && err.getMessage().contains("Invalid path rejected")));
+                                                && err.getMessage()
+                                                        .contains("Invalid path rejected")));
     }
 
     // ========== selectDeltaCandidates branches ==========

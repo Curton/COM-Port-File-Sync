@@ -1050,67 +1050,68 @@ public class FileSyncManager {
 
                 protocol.setAwaitingCommand(true);
 
-            try {
-                sendRequest.sendRequest();
+                try {
+                    sendRequest.sendRequest();
 
-                long startTime = System.currentTimeMillis();
-                while (System.currentTimeMillis() - startTime < timeoutMs) {
-                    // The guard was only checked at entry: an orphaned fetch (SwingWorker
-                    // threads survive executor shutdown) must stop when the link died or the
-                    // port was closed and reopened underneath it, or it keeps stealing the
-                    // new session's frames.
-                    if (!ready.getAsBoolean() || serialPort.currentEpoch() != portEpoch) {
-                        return null;
-                    }
-                    SyncProtocol.Message msg = protocol.receiveCommand();
-                    if (msg == null) {
-                        try {
-                            Thread.sleep(10);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
+                    long startTime = System.currentTimeMillis();
+                    while (System.currentTimeMillis() - startTime < timeoutMs) {
+                        // The guard was only checked at entry: an orphaned fetch (SwingWorker
+                        // threads survive executor shutdown) must stop when the link died or the
+                        // port was closed and reopened underneath it, or it keeps stealing the
+                        // new session's frames.
+                        if (!ready.getAsBoolean() || serialPort.currentEpoch() != portEpoch) {
                             return null;
                         }
-                        continue;
+                        SyncProtocol.Message msg = protocol.receiveCommand();
+                        if (msg == null) {
+                            try {
+                                Thread.sleep(10);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return null;
+                            }
+                            continue;
+                        }
+                        PeerFetchMatch<T> match = onExpected.onFrame(msg);
+                        if (match.matched()) {
+                            return match.value();
+                        }
+                        String cmd = msg.getCommand();
+                        if (SyncProtocol.CMD_CANCEL.equals(cmd)) {
+                            return null;
+                        }
+                        if (SyncProtocol.CMD_ERROR.equals(cmd)) {
+                            String errMsg =
+                                    msg.getParams().length > 0 ? msg.getParam(0) : "unknown";
+                            throw new IOException(remoteErrorPrefix + errMsg);
+                        }
+                        if (SyncProtocol.CMD_HEARTBEAT.equals(cmd)) {
+                            protocol.sendHeartbeatAck();
+                            connectionService.recordMessageActivity();
+                        } else if (SyncProtocol.CMD_HEARTBEAT_ACK.equals(cmd)) {
+                            connectionService.recordMessageActivity();
+                        } else {
+                            protocol.stashAsyncMessage(msg);
+                        }
                     }
-                    PeerFetchMatch<T> match = onExpected.onFrame(msg);
-                    if (match.matched()) {
-                        return match.value();
-                    }
-                    String cmd = msg.getCommand();
-                    if (SyncProtocol.CMD_CANCEL.equals(cmd)) {
+                } catch (TransferCancelledException e) {
+                    // A peer cancel is an expected outcome; log it benignly instead of raising an
+                    // error.
+                    logPeerCancel(e);
+                    // The cancelled XMODEM transfer already disabled the sync controls via its
+                    // progress events; nothing else in this path refreshes them, so do it here.
+                    eventBus.post(new SyncEvent.SyncControlRefreshEvent());
+                } catch (IOException e) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        // The fetch was abandoned - the preview that started it was dismissed - and
+                        // the interrupt is what unwound the read. There is nothing to report.
                         return null;
                     }
-                    if (SyncProtocol.CMD_ERROR.equals(cmd)) {
-                        String errMsg = msg.getParams().length > 0 ? msg.getParam(0) : "unknown";
-                        throw new IOException(remoteErrorPrefix + errMsg);
-                    }
-                    if (SyncProtocol.CMD_HEARTBEAT.equals(cmd)) {
-                        protocol.sendHeartbeatAck();
-                        connectionService.recordMessageActivity();
-                    } else if (SyncProtocol.CMD_HEARTBEAT_ACK.equals(cmd)) {
-                        connectionService.recordMessageActivity();
+                    if (ioFailureIsError) {
+                        eventBus.post(new SyncEvent.ErrorEvent(ioFailurePrefix + e.getMessage()));
                     } else {
-                        protocol.stashAsyncMessage(msg);
+                        eventBus.post(new SyncEvent.LogEvent(ioFailurePrefix + e.getMessage()));
                     }
-                }
-            } catch (TransferCancelledException e) {
-                // A peer cancel is an expected outcome; log it benignly instead of raising an
-                // error.
-                logPeerCancel(e);
-                // The cancelled XMODEM transfer already disabled the sync controls via its
-                // progress events; nothing else in this path refreshes them, so do it here.
-                eventBus.post(new SyncEvent.SyncControlRefreshEvent());
-            } catch (IOException e) {
-                if (Thread.currentThread().isInterrupted()) {
-                    // The fetch was abandoned - the preview that started it was dismissed - and
-                    // the interrupt is what unwound the read. There is nothing to report.
-                    return null;
-                }
-                if (ioFailureIsError) {
-                    eventBus.post(new SyncEvent.ErrorEvent(ioFailurePrefix + e.getMessage()));
-                } else {
-                    eventBus.post(new SyncEvent.LogEvent(ioFailurePrefix + e.getMessage()));
-                }
                 } finally {
                     protocol.setAwaitingCommand(false);
                     releaseProtocolExchangeGate();
