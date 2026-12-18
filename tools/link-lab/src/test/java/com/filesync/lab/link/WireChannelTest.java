@@ -210,6 +210,27 @@ class WireChannelTest {
 
     @Test
     @Timeout(30)
+    void slicedWriteKeepsItsOffsetOnTheWire() throws Exception {
+        WireModel model = new WireModel().baud(2_000_000).latencyMillis(0);
+        Sink device = new Sink();
+        WireChannel channel =
+                WireChannel.outbound(Trace.Dir.PEER_TO_APP, trace(), model, List.of(), 1, device);
+
+        byte[] whole = latin1("xxxxxHELLO-WIRE-WORLDyyyyy");
+        byte[] expected = latin1("HELLO-WIRE-WORLD");
+        channel.writeStream().write(whole, 5, expected.length);
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (device.size() < expected.length && System.nanoTime() < deadline) {
+            Thread.sleep(2);
+        }
+        channel.close();
+        assertEquals(expected.length, device.size());
+        assertArrayEquals(expected, device.bytes());
+    }
+
+    @Test
+    @Timeout(30)
     void byteLossSurvivesTheChannel() throws Exception {
         WireModel model = new WireModel().lossPercent(50).baud(2_000_000).latencyMillis(0);
         Sink device = new Sink();

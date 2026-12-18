@@ -245,15 +245,21 @@ public final class WireChannel implements AutoCloseable {
 
     private void offerToWire(byte[] data, int off, int len, long extraDelayNanos) {
         int surviving = faults.apply(data, off, len);
-        byte[] src = surviving < 0 ? data : faults.scratch();
-        int n = surviving < 0 ? len : surviving;
+        boolean faulted = surviving >= 0;
+        byte[] src = faulted ? faults.scratch() : data;
+        // The scratch buffer always starts the surviving bytes at index 0; the unfaulted path
+        // still carries the caller's offset into data.
+        int srcOff = faulted ? 0 : off;
+        int n = faulted ? surviving : len;
         if (WIRE_DUMP && n > 0) {
             // The wire order: what the schedule receives, in the order it receives it. The app
             // side dumps show what each thread read, which is not the same sequence when two
             // threads share one stream.
-            trace.log(Trace.Dir.WIRE, "WIRE " + kind + " " + dir.label() + " " + hex(src, off, n));
+            trace.log(
+                    Trace.Dir.WIRE,
+                    "WIRE " + kind + " " + dir.label() + " " + hex(src, srcOff, n));
         }
-        schedule.offer(src, 0, n, extraDelayNanos);
+        schedule.offer(src, srcOff, n, extraDelayNanos);
         stats.onOffered(n);
     }
 
