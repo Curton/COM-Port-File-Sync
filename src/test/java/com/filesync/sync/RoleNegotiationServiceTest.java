@@ -350,6 +350,72 @@ class RoleNegotiationServiceTest {
         assertTrue(eventBus.hasErrorEvent());
     }
 
+    @Test
+    void replyWithCurrentRoleHandlesIOException() throws IOException {
+        roleNegotiated.set(true);
+        protocol.shouldThrowIOException = true;
+        eventBus.clearEvents();
+
+        service.handleRoleNegotiate(1000L);
+
+        assertTrue(
+                eventBus.getEvents().stream()
+                        .anyMatch(
+                                e ->
+                                        e instanceof SyncEvent.ErrorEvent error
+                                                && error.getMessage()
+                                                        .contains("Failed to reply to role")));
+    }
+
+    @Test
+    void equalPriorityIsBrokenByTieBreaker() throws Exception {
+        setField("localPriority", 500L);
+        setField("localTieBreaker", 200L);
+        roleNegotiated.set(false);
+        protocol.roleNegotiateSent = false;
+
+        service.handleRoleNegotiate(500L, 100L);
+
+        assertTrue(service.isSender(), "higher local tie breaker wins equal priority");
+        assertTrue(protocol.roleNegotiateSent);
+
+        resetForTieCase(500L, 100L);
+        service.handleRoleNegotiate(500L, 300L);
+        assertFalse(service.isSender(), "lower local tie breaker loses equal priority");
+
+        resetForTieCase(500L, 100L);
+        service.handleRoleNegotiate(500L, 100L);
+        assertTrue(service.isSender(), "complete tie defaults to sender");
+    }
+
+    @Test
+    void directionChangePostsWhenWasNotNegotiatedEvenIfRoleUnchanged() {
+        isSender.set(true);
+        roleNegotiated.set(false);
+        eventBus.clearEvents();
+
+        service.handleDirectionChange(false); // complementary role is sender: unchanged
+
+        assertTrue(service.isSender());
+        assertTrue(service.isRoleNegotiated());
+        assertTrue(
+                eventBus.hasDirectionEvent(true),
+                "first negotiation must announce the role even when it did not change");
+    }
+
+    private void resetForTieCase(long priority, long tieBreaker) throws Exception {
+        roleNegotiated.set(false);
+        isSender.set(false);
+        setField("localPriority", priority);
+        setField("localTieBreaker", tieBreaker);
+    }
+
+    private void setField(String name, long value) throws Exception {
+        java.lang.reflect.Field f = RoleNegotiationService.class.getDeclaredField(name);
+        f.setAccessible(true);
+        ((java.util.concurrent.atomic.AtomicLong) f.get(service)).set(value);
+    }
+
     private static class StubProtocol extends SyncProtocol {
         boolean roleNegotiateSent = false;
         boolean directionChangeSent = false;

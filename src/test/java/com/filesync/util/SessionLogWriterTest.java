@@ -100,6 +100,71 @@ class SessionLogWriterTest {
     }
 
     @Test
+    void nullDirectoryAndNullLinesLeaveTheWriterDisabled() {
+        SessionLogWriter writer = new SessionLogWriter(null);
+        writer.append("line\n");
+        assertNull(writer.file(), "a null log directory can never open a session file");
+        writer.close();
+
+        SessionLogWriter normal = new SessionLogWriter(tempDir.toFile());
+        normal.append(null);
+        assertNull(normal.file(), "a null line must not create a session file");
+        normal.close();
+    }
+
+    @Test
+    void createsAMissingLogDirectoryOnFirstLine() throws Exception {
+        File missing = tempDir.resolve("logs/nested").toFile();
+        SessionLogWriter writer = new SessionLogWriter(missing);
+        writer.append("hello\n");
+        try {
+            assertNotNull(writer.file());
+            assertTrue(missing.isDirectory(), "the missing directory tree must be created");
+        } finally {
+            writer.close();
+        }
+    }
+
+    @Test
+    void unableToCreateLogDirectoryDisablesTheWriter() throws Exception {
+        Path plainFile = tempDir.resolve("blocker");
+        Files.writeString(plainFile, "file", StandardCharsets.UTF_8);
+        // The directory does not exist and mkdirs() cannot create it below a regular file.
+        File impossible = plainFile.resolve("logs").toFile();
+
+        SessionLogWriter writer = new SessionLogWriter(impossible);
+        writer.append("discarded\n");
+
+        assertNull(writer.file());
+        writer.close();
+    }
+
+    @Test
+    void purgeIgnoresFilesThatOnlyPartlyMatchTheSessionName() throws Exception {
+        File dir = tempDir.toFile();
+        assertTrue(new File(dir, "other.log").createNewFile());
+        assertTrue(new File(dir, "session-not-a-log.txt").createNewFile());
+        assertTrue(new File(dir, "session-dir.log").mkdir());
+        for (int i = 0; i < 11; i++) {
+            File old = new File(dir, "session-20200101-0100" + i + "-000.log");
+            assertTrue(old.createNewFile());
+            assertTrue(old.setLastModified(2_000L * i));
+        }
+
+        SessionLogWriter writer = new SessionLogWriter(dir);
+        writer.append("new\n");
+        File created = writer.file();
+        writer.close();
+
+        assertNotNull(created);
+        assertTrue(new File(dir, "other.log").exists(), "non-session files are never purged");
+        assertTrue(new File(dir, "session-not-a-log.txt").exists());
+        assertTrue(new File(dir, "session-dir.log").isDirectory());
+        assertFalse(new File(dir, "session-20200101-01000-000.log").exists());
+        assertTrue(new File(dir, "session-20200101-01002-000.log").exists());
+    }
+
+    @Test
     void concurrentAppendsNeverInterleaveLines() throws Exception {
         SessionLogWriter writer = new SessionLogWriter(tempDir.toFile());
         int threads = 4;

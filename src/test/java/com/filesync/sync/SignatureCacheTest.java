@@ -257,4 +257,30 @@ class SignatureCacheTest {
                 CacheLocations.cacheDir(),
                 "Clearing must restore the default location");
     }
+
+    @Test
+    void nullAndEmptyRemoteInputsAreRejected() throws IOException {
+        SignatureCache cache = new SignatureCache(cacheFile());
+        cache.store("app.log", null, signatures(randomBytes(500, 12)));
+        cache.store("app.log", remote(500, 42L, ""), signatures(randomBytes(500, 12)));
+        cache.flush();
+        assertFalse(cacheFile().exists(), "neither null nor empty md5 may be recorded");
+
+        assertNull(cache.lookup("app.log", null));
+        assertNull(cache.lookup("app.log", remote(500, 42L, "")));
+        assertFalse(cache.isRejected("app.log", null));
+        assertFalse(cache.isRejected("app.log", remote(500, 42L, "")));
+    }
+
+    @Test
+    void legacyEntryWithoutRemoteMd5NeverMatches() throws IOException {
+        Files.writeString(
+                cacheFile().toPath(),
+                "{\"schemaVersion\":1,\"entries\":{\"app.log\":{\"remoteSize\":500,"
+                        + "\"signaturesBase64\":\"AAAA\",\"rejected\":false}}}");
+
+        SignatureCache cache = new SignatureCache(cacheFile());
+
+        assertNull(cache.lookup("app.log", remote(500, 42L, "md5-value")));
+    }
 }

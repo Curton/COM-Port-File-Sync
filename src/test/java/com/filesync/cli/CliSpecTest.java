@@ -230,6 +230,73 @@ class CliSpecTest {
     }
 
     @Test
+    void rejectsDuplicateFlagsAndOutOfRangeValues() throws Exception {
+        String folder = folderArg();
+        SettingsManager settings = settings();
+        Path plainFile = Files.createFile(tempDir.resolve("plain-file"));
+
+        assertThrows(CliSpec.UsageException.class, () -> CliSpec.parse(null, settings));
+        assertThrows(
+                CliSpec.UsageException.class,
+                () ->
+                        CliSpec.parse(
+                                new String[] {
+                                    "send",
+                                    "--port",
+                                    "COM1",
+                                    "--folder",
+                                    folder,
+                                    "--strict",
+                                    "--strict"
+                                },
+                                settings));
+        assertThrows(
+                CliSpec.UsageException.class,
+                () ->
+                        CliSpec.parse(
+                                new String[] {
+                                    "send",
+                                    "--port",
+                                    "COM1",
+                                    "--folder",
+                                    folder,
+                                    "--debug",
+                                    "--debug"
+                                },
+                                settings));
+        assertThrows(
+                CliSpec.UsageException.class,
+                () ->
+                        CliSpec.parse(
+                                new String[] {
+                                    "send", "--port", "COM1", "--folder", folder, "--baud", "0"
+                                },
+                                settings));
+        assertThrows(
+                CliSpec.UsageException.class,
+                () ->
+                        CliSpec.parse(
+                                new String[] {
+                                    "send", "--port", "COM1", "--folder", folder, "--databits", "4"
+                                },
+                                settings));
+        assertThrows(
+                CliSpec.UsageException.class,
+                () ->
+                        CliSpec.parse(
+                                new String[] {
+                                    "send", "--port", "COM1", "--folder", plainFile.toString()
+                                },
+                                settings));
+        assertThrows(
+                CliSpec.UsageException.class,
+                () ->
+                        CliSpec.parse(
+                                new String[] {"send", "--port", "   ", "--folder", folder},
+                                settings));
+    }
+
+    @Test
     void rejectsConflictingAndDuplicateFlags() throws Exception {
         String folder = folderArg();
         SettingsManager settings = settings();

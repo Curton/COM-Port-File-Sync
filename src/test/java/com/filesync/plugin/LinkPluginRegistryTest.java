@@ -67,6 +67,14 @@ class LinkPluginRegistryTest {
     }
 
     @Test
+    void loadDefaultDiscoversClasspathPlugins() {
+        LinkPluginRegistry registry = LinkPluginRegistry.loadDefault();
+
+        assertFalse(registry.isEmpty());
+        assertTrue(registry.isPluginPort(ClasspathTestPlugin.ENDPOINT_ID));
+    }
+
+    @Test
     void pluginListIsAnImmutableCopy() {
         FakeLinkPlugin bridge = new FakeLinkPlugin("hidlink").endpoint("hidlink:A");
         java.util.List<LinkPlugin> source = new java.util.ArrayList<>(java.util.List.of(bridge));

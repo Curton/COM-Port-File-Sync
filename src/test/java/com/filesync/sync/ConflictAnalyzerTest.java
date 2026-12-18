@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -675,5 +676,180 @@ class ConflictAnalyzerTest {
                         Set.of("archive.gz"), remoteManifest, localDir.toFile());
 
         assertTrue(appendShaped.isEmpty());
+    }
+
+    // ========== remaining edge cases ==========
+
+    @Test
+    void filterTrivialConflictsKeepsBinaryAndPreResolvesWhitespaceOnlyText() {
+        FileChangeDetector.FileInfo info = new FileChangeDetector.FileInfo("a", 3, 0, "m");
+        ConflictInfo binary = new ConflictInfo("a.bin", info, info, true, new byte[] {1, 2, 3});
+        ConflictInfo meaningfulText =
+                new ConflictInfo(
+                        "a.txt", info, info, false, "hello".getBytes(StandardCharsets.UTF_8));
+        meaningfulText.setRemoteContent("world".getBytes(StandardCharsets.UTF_8));
+        ConflictInfo blankLineOnly =
+                new ConflictInfo(
+                        "b.txt",
+                        info,
+                        info,
+                        false,
+                        "line1\n\nline2".getBytes(StandardCharsets.UTF_8));
+        blankLineOnly.setRemoteContent("line1\nline2".getBytes(StandardCharsets.UTF_8));
+        List<ConflictInfo> conflicts =
+                new java.util.ArrayList<>(List.of(binary, meaningfulText, blankLineOnly));
+
+        List<ConflictInfo> result = ConflictAnalyzer.filterTrivialConflicts(conflicts);
+
+        assertEquals(3, result.size(), "nothing is removed from the list");
+        assertNull(binary.getDiffResult(), "binary conflicts are never annotated with a diff");
+        assertTrue(meaningfulText.hasMeaningfulDifferences());
+        assertNotNull(meaningfulText.getDiffResult());
+        assertEquals(ConflictInfo.Resolution.UNRESOLVED, meaningfulText.getResolution());
+        assertFalse(blankLineOnly.hasMeaningfulDifferences());
+        assertEquals(
+                ConflictInfo.Resolution.KEEP_LOCAL,
+                blankLineOnly.getResolution(),
+                "a whitespace-only text conflict is pre-resolved to keep the local version");
+    }
+
+    @Test
+    void computeConflictDiffIgnoresBinaryConflicts() {
+        FileChangeDetector.FileInfo info = new FileChangeDetector.FileInfo("a.bin", 3, 0, "m");
+        ConflictInfo binary = new ConflictInfo("a.bin", info, info, true, null);
+        binary.setRemoteContent("remote".getBytes(StandardCharsets.UTF_8));
+
+        ConflictAnalyzer.computeConflictDiff(binary);
+
+        assertNull(binary.getDiffResult(), "no diff is computed for binary conflicts");
+    }
+
+    @Test
+    void exemptPrefixShapedConflictsHandlesEmptyAndUnverifiableInputs(@TempDir Path tempDir) {
+        File localFolder = tempDir.toFile();
+        assertTrue(ConflictAnalyzer.exemptPrefixShapedConflicts(null, localFolder).isEmpty());
+        assertTrue(
+                ConflictAnalyzer.exemptPrefixShapedConflicts(
+                                new java.util.ArrayList<>(), localFolder)
+                        .isEmpty());
+
+        FileChangeDetector.FileInfo info = new FileChangeDetector.FileInfo("x.bin", 10, 0, "md5");
+        // Binary conflict with missing local info is skipped.
+        ConflictInfo noLocalInfo = new ConflictInfo("x.bin", null, info, true, null);
+        // Remote empty (size 0) is not a prefix candidate.
+        ConflictInfo emptyRemote =
+                new ConflictInfo(
+                        "y.bin",
+                        new FileChangeDetector.FileInfo("y.bin", 10, 0, "m"),
+                        new FileChangeDetector.FileInfo("y.bin", 0, 0, "m"),
+                        true,
+                        null);
+        // Remote md5 missing is skipped.
+        ConflictInfo noRemoteMd5 =
+                new ConflictInfo(
+                        "z.bin",
+                        new FileChangeDetector.FileInfo("z.bin", 10, 0, "m"),
+                        new FileChangeDetector.FileInfo("z.bin", 5, 0, null),
+                        true,
+                        null);
+        // Prefix candidate whose local file is absent on disk is skipped.
+        ConflictInfo missingFile =
+                new ConflictInfo(
+                        "missing.bin",
+                        new FileChangeDetector.FileInfo("missing.bin", 100, 0, "m"),
+                        new FileChangeDetector.FileInfo("missing.bin", 50, 0, "remote-md5"),
+                        true,
+                        null);
+        // Prefix candidate whose on-disk file is shorter than the announced prefix is skipped.
+        ConflictInfo shortFile =
+                new ConflictInfo(
+                        "short.bin",
+                        new FileChangeDetector.FileInfo("short.bin", 100, 0, "m"),
+                        new FileChangeDetector.FileInfo("short.bin", 50, 0, "remote-md5"),
+                        true,
+                        null);
+        List<ConflictInfo> conflicts =
+                new java.util.ArrayList<>(
+                        List.of(noLocalInfo, emptyRemote, noRemoteMd5, missingFile, shortFile));
+        try {
+            Files.writeString(tempDir.resolve("short.bin"), "tiny");
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+
+        Set<String> exempted = ConflictAnalyzer.exemptPrefixShapedConflicts(conflicts, localFolder);
+
+        assertTrue(exempted.isEmpty());
+        assertEquals(5, conflicts.size(), "none of these conflicts can be verified as a prefix");
+    }
+
+    @Test
+    void exemptPrefixShapedConflictsKeepsMismatchedPrefixHash(@TempDir Path tempDir)
+            throws IOException {
+        Path localFile = tempDir.resolve("diff.bin");
+        byte[] full = new byte[96];
+        byte[] differentPrefix = new byte[64];
+        for (int i = 0; i < full.length; i++) {
+            full[i] = (byte) (i % 2 == 0 ? 0x00 : 0x41 + (i % 26));
+        }
+        java.util.Arrays.fill(differentPrefix, (byte) 0x55);
+        Files.write(localFile, full);
+        String remoteMd5 = FileChangeDetector.manifestMd5(differentPrefix);
+
+        ConflictInfo conflict =
+                new ConflictInfo(
+                        "diff.bin",
+                        new FileChangeDetector.FileInfo("diff.bin", 96, 0, "local"),
+                        new FileChangeDetector.FileInfo("diff.bin", 64, 0, remoteMd5),
+                        true,
+                        null);
+        List<ConflictInfo> conflicts = new java.util.ArrayList<>(List.of(conflict));
+
+        Set<String> exempted =
+                ConflictAnalyzer.exemptPrefixShapedConflicts(conflicts, tempDir.toFile());
+
+        assertTrue(exempted.isEmpty());
+        assertEquals(1, conflicts.size(), "a prefix hash mismatch is a genuine modification");
+    }
+
+    @Test
+    void findPrefixShapedDeltaCandidatesHandlesNullAndEmptyInputs() {
+        assertTrue(
+                ConflictAnalyzer.findPrefixShapedDeltaCandidates(null, null, tempDir.toFile())
+                        .isEmpty());
+        assertTrue(
+                ConflictAnalyzer.findPrefixShapedDeltaCandidates(Set.of(), null, tempDir.toFile())
+                        .isEmpty());
+        assertTrue(
+                ConflictAnalyzer.findPrefixShapedDeltaCandidates(
+                                Set.of("a"), null, tempDir.toFile())
+                        .isEmpty());
+    }
+
+    @Test
+    void findConflictsWithoutStateStoreTreatsDifferenceAsConflict() throws IOException {
+        ConflictSetup setup = setup("local version", "remote version");
+
+        List<ConflictInfo> conflicts =
+                ConflictAnalyzer.findConflicts(
+                        setup.localManifest, setup.remoteManifest, setup.localDir.toFile(), null);
+
+        assertEquals(1, conflicts.size(), "a null store means no recorded history");
+    }
+
+    @Test
+    void contentDiffersHandlesOneSidedHash() {
+        FileChangeDetector.FileInfo noHash = new FileChangeDetector.FileInfo("p", 10, 0, null);
+        FileChangeDetector.FileInfo hashed = new FileChangeDetector.FileInfo("p", 10, 0, "abc");
+
+        assertFalse(
+                ConflictAnalyzer.contentDiffers(hashed, noHash),
+                "same size and time fall back to metadata despite one-sided hash");
+        assertFalse(ConflictAnalyzer.contentDiffers(noHash, hashed));
+        FileChangeDetector.FileInfo newer =
+                new FileChangeDetector.FileInfo("p", 10, 10_000L, "abc");
+        assertTrue(ConflictAnalyzer.contentDiffers(newer, noHash));
+        FileChangeDetector.FileInfo bigger = new FileChangeDetector.FileInfo("p", 20, 0, "abc");
+        assertTrue(ConflictAnalyzer.contentDiffers(noHash, bigger));
     }
 }

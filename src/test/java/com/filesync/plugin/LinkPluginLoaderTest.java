@@ -92,6 +92,57 @@ class LinkPluginLoaderTest {
         assertEquals("plugins", LinkPluginLoader.defaultPluginDirectory().getFileName().toString());
     }
 
+    @Test
+    void classpathProviderFailureIsReportedNotFatal(@TempDir Path dir) throws IOException {
+        Path services = dir.resolve(SERVICE_FILE);
+        Files.createDirectories(services.getParent());
+        Files.writeString(services, "no.such.ProviderClass\n", StandardCharsets.UTF_8);
+        try (java.net.URLClassLoader loader =
+                new java.net.URLClassLoader(
+                        new java.net.URL[] {dir.toUri().toURL()},
+                        ClassLoader.getPlatformClassLoader())) {
+            assertTrue(
+                    LinkPluginLoader.loadFromClasspath(loader).isEmpty(),
+                    "a broken classpath provider must not escape as an error");
+        }
+    }
+
+    @Test
+    void jarWithEmptyServiceFileIsClosedAndSkipped(@TempDir Path dir) throws IOException {
+        Path jar = dir.resolve("empty-service.jar");
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+            out.putNextEntry(new JarEntry(SERVICE_FILE));
+            out.closeEntry();
+        }
+
+        assertTrue(
+                LinkPluginLoader.loadFromDirectory(dir, ClassLoader.getPlatformClassLoader())
+                        .isEmpty());
+    }
+
+    @Test
+    void jarWhoseProviderCannotBeInstantiatedIsReportedAndClosed(@TempDir Path dir)
+            throws IOException {
+        Path jar = dir.resolve("bad-provider.jar");
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+            out.putNextEntry(new JarEntry(SERVICE_FILE));
+            // String has no public no-argument constructor, so ServiceLoader cannot instantiate it.
+            out.write((String.class.getName() + "\n").getBytes(StandardCharsets.UTF_8));
+            out.closeEntry();
+        }
+
+        assertTrue(
+                LinkPluginLoader.loadFromDirectory(dir, ClassLoader.getPlatformClassLoader())
+                        .isEmpty());
+    }
+
+    @Test
+    void loadDefaultIncludesClasspathProviders() {
+        List<LinkPlugin> plugins = LinkPluginLoader.loadDefault();
+
+        assertTrue(plugins.stream().anyMatch(p -> "classpath-test".equals(p.name())));
+    }
+
     /** Writes a jar holding the provider class and its service declaration. */
     private static void writePluginJar(Path jar) throws IOException {
         try (OutputStream file = Files.newOutputStream(jar);

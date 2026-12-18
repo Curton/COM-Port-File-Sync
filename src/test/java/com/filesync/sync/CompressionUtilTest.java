@@ -225,6 +225,40 @@ class CompressionUtilTest {
 
         byte[] notDecompressed = CompressionUtil.decompressIfNeeded(compressed, false);
         assertArrayEquals(compressed, notDecompressed, "Should not decompress when flag is false");
+
+        // Flag set but payload lacks the GZIP magic: returned untouched, never fed to
+        // GZIPInputStream.
+        byte[] plain = "plain bytes".getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(
+                plain,
+                CompressionUtil.decompressIfNeeded(plain, true),
+                "non-GZIP data must be passed through even when the flag is set");
+    }
+
+    @Test
+    void isCompressedRequiresBothMagicBytes() {
+        assertFalse(CompressionUtil.isCompressed(new byte[] {0x1f, 0x00}));
+        assertFalse(CompressionUtil.isCompressed(new byte[] {0x00, (byte) 0x8b}));
+        assertTrue(CompressionUtil.isCompressed(new byte[] {0x1f, (byte) 0x8b}));
+    }
+
+    @Test
+    void decompressTruncatedReturnsNullForNullInput() throws IOException {
+        assertNull(CompressionUtil.decompressTruncated(null));
+    }
+
+    @Test
+    void hasHighCompressionPotentialRejectsPoorlyCompressiblePrintableData() {
+        // High-byte (0x80-0xFF) pseudo-random payload with an unknown extension: those bytes are
+        // treated as text, so the trial compression decides, and its ratio stays above 85%.
+        byte[] highByteRandom = new byte[4000];
+        java.util.Random rng = new java.util.Random(20260101L);
+        for (int i = 0; i < highByteRandom.length; i++) {
+            highByteRandom[i] = (byte) (128 + rng.nextInt(128));
+        }
+
+        assertFalse(CompressionUtil.hasHighCompressionPotential("data.unknown", highByteRandom));
+        assertTrue(CompressionUtil.estimateCompressionRatio(highByteRandom) >= 0.85);
     }
 
     @Test

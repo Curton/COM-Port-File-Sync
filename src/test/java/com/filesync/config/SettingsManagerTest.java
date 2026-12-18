@@ -6,7 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.prefs.BackingStoreException;
+import java.util.prefs.Preferences;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -313,6 +316,206 @@ class SettingsManagerTest {
         assertTrue(
                 settings.persistCalls > 0,
                 "the mapping writer must still flush the preferences node");
+    }
+
+    // ========== persistence edge cases and history repair ==========
+
+    @Test
+    void sharedTextAutoCopyRoundTripsAndPersists() {
+        SettingsManager settings = new SettingsManager(true);
+        settings.setSharedTextAutoCopy(true);
+        assertTrue(settings.isSharedTextAutoCopy());
+        settings.save();
+        assertTrue(new SettingsManager(true).isSharedTextAutoCopy());
+
+        settings.setSharedTextAutoCopy(false);
+        settings.save();
+        assertFalse(new SettingsManager(true).isSharedTextAutoCopy());
+    }
+
+    @Test
+    void getStopBitsIndexFindsKnownValuesAndDefaultsToZero() {
+        assertEquals(0, SettingsManager.getStopBitsIndex(SettingsManager.STOP_BITS_VALUES[0]));
+        assertEquals(1, SettingsManager.getStopBitsIndex(SettingsManager.STOP_BITS_VALUES[1]));
+        assertEquals(2, SettingsManager.getStopBitsIndex(SettingsManager.STOP_BITS_VALUES[2]));
+        assertEquals(0, SettingsManager.getStopBitsIndex(-12345));
+    }
+
+    @Test
+    void loadRememberedFolderMappingsRepairsStaleEntries() {
+        SettingsManager settings = new SettingsManager(true);
+        String port = "COM99_STALE_" + System.nanoTime();
+        Preferences prefs = testPrefs();
+        String key = "folderMapping." + port + ".";
+        prefs.putInt(key + "count", 3);
+        prefs.put(key + "0.sender", "C:\\a");
+        prefs.put(key + "0.receiver", "D:\\b");
+        prefs.put(key + "1.sender", "  ");
+        prefs.put(key + "1.receiver", "D:/orphan");
+        prefs.put(key + "2.sender", "C:/a");
+        prefs.put(key + "2.receiver", "D:/b");
+
+        List<String[]> mappings = settings.getRememberedFolderMappings(port);
+
+        assertEquals(1, mappings.size(), "blank and duplicate stored entries collapse to one");
+        assertArrayEquals(new String[] {"C:/a", "D:/b"}, mappings.get(0));
+        assertEquals(1, prefs.getInt(key + "count", -1), "the repaired list is written back");
+        assertEquals("", prefs.get(key + "1.sender", ""), "stale slots are removed");
+    }
+
+    @Test
+    void negativeStoredMappingCountIsNormalized() {
+        Preferences prefs = testPrefs();
+        String port = "COM99_NEG_" + System.nanoTime();
+        String key = "folderMapping." + port + ".";
+        prefs.putInt(key + "count", -4);
+        SettingsManager settings = new SettingsManager(true);
+
+        assertTrue(settings.getRememberedFolderMappings(port).isEmpty());
+    }
+
+    @Test
+    void nullPortMapsToTheDefaultContext() {
+        SettingsManager settings = new SettingsManager(true);
+        String sender = "C:/nullport_" + System.nanoTime();
+        try {
+            settings.setRememberedFolderMapping(null, sender, "D:/r");
+            assertEquals("D:/r", settings.findReceiverFolderForSender(sender, null));
+        } finally {
+            Preferences prefs = testPrefs();
+            prefs.remove("folderMapping.default.count");
+            for (int i = 0; i < SettingsManager.MAX_REMEMBERED_FOLDER_MAPPINGS; i++) {
+                prefs.remove("folderMapping.default." + i + ".sender");
+                prefs.remove("folderMapping.default." + i + ".receiver");
+            }
+        }
+    }
+
+    @Test
+    void rememberedMappingsAreCappedAtTenNewestFirst() {
+        SettingsManager settings = new SettingsManager(true);
+        String port = "COM99_CAP_" + System.nanoTime();
+        for (int i = 0; i < 12; i++) {
+            settings.setRememberedFolderMapping(port, "C:/s" + i, "D:/r" + i);
+        }
+
+        List<String[]> mappings = settings.getRememberedFolderMappings(port);
+        assertEquals(10, mappings.size());
+        assertArrayEquals(new String[] {"C:/s11", "D:/r11"}, mappings.get(0));
+        assertArrayEquals(new String[] {"C:/s2", "D:/r2"}, mappings.get(9));
+    }
+
+    @Test
+    void recentFolderHistorySkipsBlankSlotsAndFallsBackToLastFolder() {
+        Preferences prefs = testPrefs();
+        String tag = "com99history" + System.nanoTime();
+        prefs.putInt("folderHistorySize", 2);
+        prefs.put("folderHistory.0", "   ");
+        prefs.put("folderHistory.1", "");
+        prefs.put("lastFolder", "C:\\legacy\\" + tag);
+        try {
+            SettingsManager settings = new SettingsManager(true);
+            assertEquals(List.of("C:/legacy/" + tag), settings.getRecentFolders());
+        } finally {
+            prefs.put("lastFolder", "");
+        }
+    }
+
+    @Test
+    void saveClearsStaleRecentFolderSlotsWhenListIsShort() throws Exception {
+        Preferences prefs = testPrefs();
+        SettingsManager settings = new SettingsManager(true);
+        setRecentFolders(settings, new ArrayList<>());
+        prefs.put("folderHistory.5", "stale");
+
+        settings.save();
+
+        assertEquals("", prefs.get("folderHistory.5", ""));
+        assertEquals(0, prefs.getInt("folderHistorySize", -1));
+
+        setRecentFolders(settings, new ArrayList<>(List.of("C:/only")));
+        settings.save();
+        assertEquals("C:/only", prefs.get("folderHistory.0", ""));
+        assertEquals("", prefs.get("folderHistory.1", ""));
+    }
+
+    @Test
+    void recentFolderDedupeSkipsBlanksDropsDuplicatesAndCaps() throws Exception {
+        SettingsManager settings = new SettingsManager(true);
+        List<String> raw = new ArrayList<>();
+        raw.add(null);
+        raw.add("   ");
+        raw.add("C:\\a");
+        raw.add("C:/a");
+        for (int i = 0; i < 12; i++) {
+            raw.add("C:/x" + i);
+        }
+        setRecentFolders(settings, raw);
+
+        settings.save();
+
+        List<String> saved = settings.getRecentFolders();
+        assertEquals(SettingsManager.MAX_RECENT_FOLDERS, saved.size());
+        assertEquals("C:/a", saved.get(0), "duplicates collapse and blanks disappear");
+        assertEquals("C:/x8", saved.get(saved.size() - 1), "oldest overflow entries are dropped");
+        assertFalse(saved.contains("C:/x9"));
+    }
+
+    @Test
+    void saveWritesEmptyStringsForNullPortAndFolder() {
+        Preferences prefs = testPrefs();
+        SettingsManager settings = new SettingsManager(true);
+        settings.setLastPort(null);
+        settings.setLastFolder(null);
+
+        settings.save();
+
+        assertEquals("", prefs.get("lastPort", "missing"));
+        assertEquals("", prefs.get("lastFolder", "missing"));
+    }
+
+    @Test
+    void persistPreferencesSwallowsFlushFailure() throws Exception {
+        SettingsManager settings = new SettingsManager(true);
+        Preferences mockPrefs = org.mockito.Mockito.mock(Preferences.class);
+        org.mockito.Mockito.doThrow(new BackingStoreException("disk full")).when(mockPrefs).flush();
+        java.lang.reflect.Field f = SettingsManager.class.getDeclaredField("prefs");
+        f.setAccessible(true);
+        Object original = f.get(settings);
+        try {
+            f.set(settings, mockPrefs);
+            settings.persistPreferences(); // must swallow the failure
+        } finally {
+            f.set(settings, original);
+        }
+    }
+
+    @Test
+    void isMappingMatchWithOneEmptyRememberedSideComparesNormally() {
+        assertFalse(SettingsManager.isMappingMatch("C:/local", "D:/remote", "", "D:/remote"));
+        assertFalse(SettingsManager.isMappingMatch("C:/local", "D:/remote", "C:/local", ""));
+        assertTrue(SettingsManager.isMappingMatch("", "", "", ""));
+    }
+
+    @Test
+    void isBothSidesChangedReturnsFalseWhenAnySideIsEmpty() {
+        assertFalse(
+                SettingsManager.isBothSidesChangedFromRemembered("", "D:/new", "C:/old", "D:/old"));
+        assertFalse(
+                SettingsManager.isBothSidesChangedFromRemembered("C:/new", "D:/new", "", "D:/old"));
+        assertFalse(
+                SettingsManager.isBothSidesChangedFromRemembered("C:/new", "D:/new", "C:/old", ""));
+    }
+
+    private static Preferences testPrefs() {
+        return Preferences.userRoot().node("com/filesync/test");
+    }
+
+    private static void setRecentFolders(SettingsManager settings, List<String> folders)
+            throws Exception {
+        java.lang.reflect.Field f = SettingsManager.class.getDeclaredField("recentFolders");
+        f.setAccessible(true);
+        f.set(settings, folders);
     }
 
     /** Records how often the persist step runs, without touching the real backing store. */

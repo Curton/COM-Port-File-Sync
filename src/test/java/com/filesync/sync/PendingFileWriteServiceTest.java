@@ -173,6 +173,42 @@ class PendingFileWriteServiceTest {
         assertTrue(logContains("Skipped 2 file(s)"));
     }
 
+    @Test
+    void retryAndSkipIgnoreNullOrEmptyPathLists() {
+        int eventsBefore = pendingEvents.size();
+        service.retry(null);
+        service.retry(List.of());
+        service.skip(null);
+        service.skip(List.of());
+        service.skipAll(); // nothing pending: no notification either
+        service.skip(List.of("not-pending.txt")); // removing an absent path is a no-op
+        service.markWritten("not-pending.txt");
+
+        assertEquals(eventsBefore, pendingEvents.size(), "no transfer happened, so no UI events");
+    }
+
+    @Test
+    void enqueueAboveTheCapPostsAnErrorButKeepsEveryEntry() {
+        List<SyncEvent.ErrorEvent> errors = new CopyOnWriteArrayList<>();
+        SimpleSyncEventBus bus = new SimpleSyncEventBus();
+        bus.register(
+                event -> {
+                    if (event instanceof SyncEvent.ErrorEvent errorEvent) {
+                        errors.add(errorEvent);
+                    }
+                });
+        PendingFileWriteService crowded = new PendingFileWriteService(bus);
+
+        for (int i = 0; i <= 100; i++) {
+            crowded.enqueue(tempDir.toFile(), "f" + i + ".txt", new byte[0], 0L, "locked");
+        }
+
+        assertEquals(101, crowded.getPendingCount());
+        assertEquals(1, errors.size(), "one warning once the cap is exceeded");
+        assertTrue(errors.get(0).getMessage().contains("101 files are waiting"));
+        assertTrue(errors.get(0).getMessage().contains("f100.txt"));
+    }
+
     private boolean logContains(String fragment) {
         return logEvents.stream().anyMatch(e -> e.getMessage().contains(fragment));
     }

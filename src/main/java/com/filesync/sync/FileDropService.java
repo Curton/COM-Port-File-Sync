@@ -359,7 +359,7 @@ public class FileDropService {
         transferInProgress.set(false);
     }
 
-    private File getDownloadsDirectory() {
+    File getDownloadsDirectory() {
         File downloadsDir = getWindowsKnownDownloadsDirectory();
         if (downloadsDir != null) {
             return downloadsDir;
@@ -394,7 +394,7 @@ public class FileDropService {
         return null;
     }
 
-    private File getWindowsKnownDownloadsDirectory() {
+    File getWindowsKnownDownloadsDirectory() {
         String osName = System.getProperty("os.name", "").toLowerCase();
         if (!osName.contains("win")) {
             return null;
@@ -433,7 +433,7 @@ public class FileDropService {
         return null;
     }
 
-    private File parseKnownFolderFromRegLine(String line) {
+    File parseKnownFolderFromRegLine(String line) {
         if (line == null || line.isBlank()) {
             return null;
         }
@@ -455,7 +455,7 @@ public class FileDropService {
         return new File(candidate);
     }
 
-    private String expandEnvironmentVariables(String value) {
+    String expandEnvironmentVariables(String value) {
         StringBuilder builder = new StringBuilder();
         int cursor = 0;
         while (cursor < value.length()) {
@@ -480,7 +480,7 @@ public class FileDropService {
         return builder.toString();
     }
 
-    private File resolveExplicitDownloads(File homeDir) {
+    File resolveExplicitDownloads(File homeDir) {
         File explicitDownloads = new File(homeDir, "Downloads");
         if (explicitDownloads.exists() && explicitDownloads.isDirectory()) {
             return explicitDownloads;
@@ -488,7 +488,7 @@ public class FileDropService {
         return null;
     }
 
-    private File getXdgDownloadsDirectory(File homeDir) {
+    File getXdgDownloadsDirectory(File homeDir) {
         File xdgFile = new File(homeDir, ".config/user-dirs.dirs");
         if (!xdgFile.exists() || !xdgFile.isFile()) {
             return null;
@@ -524,7 +524,7 @@ public class FileDropService {
         return null;
     }
 
-    private String decodeXdgDirectoryValue(String encoded, File homeDir) {
+    String decodeXdgDirectoryValue(String encoded, File homeDir) {
         if (encoded == null || encoded.isBlank()) {
             return "";
         }
@@ -538,7 +538,7 @@ public class FileDropService {
         return value;
     }
 
-    private boolean looksLikeDownloadsFolder(File directory) {
+    boolean looksLikeDownloadsFolder(File directory) {
         if (directory == null) {
             return false;
         }
@@ -547,7 +547,7 @@ public class FileDropService {
     }
 
     /** Strip path separators and traversal sequences from a remote-supplied filename. */
-    private static String sanitizeFileName(String name) {
+    static String sanitizeFileName(String name) {
         if (name == null || name.trim().isEmpty()) {
             return "file";
         }

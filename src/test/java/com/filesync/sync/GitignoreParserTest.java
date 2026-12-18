@@ -129,6 +129,43 @@ class GitignoreParserTest {
                 "Windows separators should be normalized before matching");
     }
 
+    @Test
+    void blankCommentAndEmptyPatternsAreSkipped() throws IOException {
+        writeGitignore(tempDir, "", "   ", "# a comment", "/", "?", "data?.txt", "ab**cd");
+
+        GitignoreParser parser = new GitignoreParser(tempDir.toFile());
+        parser.loadGitignoreFiles();
+
+        assertTrue(parser.isIgnored("data1.txt", false), "? must match exactly one non-slash char");
+        assertFalse(parser.isIgnored("data12.txt", false), "? must not match two chars");
+        assertTrue(parser.isIgnored("ab123cd", false), "** in the middle matches any run");
+        assertFalse(parser.isIgnored("readme.txt", false));
+    }
+
+    @Test
+    void loadRootFileOnlyIgnoresFilesInSubdirectories() throws IOException {
+        writeGitignore(tempDir, "*.tmp");
+        Files.createDirectories(tempDir.resolve("sub"));
+        writeGitignore(tempDir.resolve("sub"), "*.log");
+
+        GitignoreParser parser = new GitignoreParser(tempDir.toFile());
+        parser.loadRootFileOnly();
+
+        assertTrue(parser.isIgnored("root.tmp", false));
+        assertFalse(
+                parser.isIgnored("sub/nested.log", false),
+                "a nested .gitignore must not be loaded in root-only mode");
+    }
+
+    @Test
+    void loadRootFileOnlyWithoutAFileLoadsNothing() throws IOException {
+        GitignoreParser parser = new GitignoreParser(tempDir.toFile());
+
+        parser.loadRootFileOnly();
+
+        assertFalse(parser.isIgnored("anything.tmp", false));
+    }
+
     private static void writeGitignore(Path directory, String... lines) throws IOException {
         Path gitignore = directory.resolve(".gitignore");
         String content = Arrays.stream(lines).collect(Collectors.joining(System.lineSeparator()));

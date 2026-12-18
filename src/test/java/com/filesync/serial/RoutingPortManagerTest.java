@@ -29,16 +29,45 @@ class RoutingPortManagerTest {
     void aPlainPortNameGoesToTheSystemManager() throws IOException {
         RecordingPortManager system = new RecordingPortManager("COM3");
         RoutingPortManager routing = new RoutingPortManager(system, registryOf());
+        assertEquals(null, routing.getPortName(), "closed routing manager has no port name");
 
         assertTrue(routing.open("COM3"));
         routing.writeLine("hello");
+        routing.clearInputBuffer();
+        byte[] oneByte = new byte[1];
 
         assertEquals(1, system.openCalls.get());
         assertTrue(routing.isOpen());
         assertEquals("COM3", routing.getPortName());
         assertEquals("hello\n", system.writtenText());
         assertEquals(42, routing.read());
+        assertEquals(1, routing.read(oneByte), "bulk read is forwarded to the active delegate");
+        assertEquals(42, oneByte[0]);
         assertEquals(2, routing.available());
+    }
+
+    @Test
+    void reopeningThePlainPortKeepsTheSameSystemDelegate() {
+        RecordingPortManager system = new RecordingPortManager("COM3");
+        RoutingPortManager routing = new RoutingPortManager(system, registryOf());
+
+        assertTrue(routing.open("COM3"));
+        assertTrue(routing.open("COM3"));
+
+        assertEquals(2, system.openCalls.get());
+        assertEquals(0, system.closeCalls.get(), "same delegate is not retired on reopen");
+    }
+
+    @Test
+    void aFailedPlainPortOpenDoesNotCloseTheSystemDelegate() {
+        RecordingPortManager system = new RecordingPortManager("COM3");
+        system.openResult = false;
+        RoutingPortManager routing = new RoutingPortManager(system, registryOf());
+
+        assertFalse(routing.open("COM3"));
+
+        assertEquals(0, system.closeCalls.get(), "the system manager is not a plugin delegate");
+        assertFalse(routing.isOpen());
     }
 
     @Test

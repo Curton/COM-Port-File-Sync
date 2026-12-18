@@ -63,7 +63,7 @@ class SafePathsTest {
         Path link = base.toPath().resolve("link");
         try {
             Files.createSymbolicLink(link, outside);
-        } catch (IOException e) {
+        } catch (IOException | UnsupportedOperationException e) {
             // Without privilege to create symlinks the case cannot be exercised here; the lexical
             // checks above still cover the rest of the contract.
             return;

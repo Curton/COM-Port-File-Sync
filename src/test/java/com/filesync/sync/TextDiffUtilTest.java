@@ -84,6 +84,16 @@ class TextDiffUtilTest {
             {"hello world", "hello there", true},
             {null, "hello", true},
             {"hello", null, true},
+            {"", "hello", true},
+            {"hello", "", true},
+            // Whitespace-only lines at mismatched positions are skipped on both sides.
+            {"a\n \nb", "a\n\nc", true},
+            // Non-blank trailing lines left over on either side are real changes.
+            {"a\nb", "a", true},
+            {"a", "a\nb", true},
+            // A trailing whitespace-only line on one side is not a change on its own; combined
+            // with a real change on the other side it is still reported as meaningful.
+            {"a\nb\n  ", "a\nb\nc", true},
         };
         for (Object[] c : cases) {
             assertEquals(
@@ -222,6 +232,29 @@ class TextDiffUtilTest {
         DiffResult result = TextDiffUtil.computeDiff(textOf(local), textOf(remote));
         assertEquals(2 * edits, result.getChangeCount());
         assertEquals(lines - edits, result.getUnchangedCount());
+    }
+
+    // ========== toString formatting ==========
+
+    @Test
+    void diffLineToStringPrefixesEachLineType() {
+        assertEquals("  same", new DiffLine(DiffLineType.UNCHANGED, "same", 1, 1).toString());
+        assertEquals("- old", new DiffLine(DiffLineType.REMOVED, "old", 2, -1).toString());
+        assertEquals("+ new", new DiffLine(DiffLineType.ADDED, "new", -1, 2).toString());
+    }
+
+    @Test
+    void diffHunkToStringUsesUnifiedHeaderAndLines() {
+        DiffHunk hunk =
+                new DiffHunk(
+                        java.util.List.of(
+                                new DiffLine(DiffLineType.UNCHANGED, "keep", 1, 1),
+                                new DiffLine(DiffLineType.REMOVED, "old", 2, -1),
+                                new DiffLine(DiffLineType.ADDED, "new", -1, 2)),
+                        1,
+                        1);
+
+        assertEquals("@@ -1,2 +1,2 @@\n  keep\n- old\n+ new\n", hunk.toString());
     }
 
     // ========== hasMeaningfulDifferences streaming pre-check ==========

@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
@@ -2172,6 +2173,561 @@ class FileSyncManagerTest {
         } finally {
             stopQuietly(fsm);
         }
+    }
+
+    // ========== additional coverage: accessors, guards, frames ==========
+
+    @Test
+    void stateAccessorsAndRoleConfirmation() {
+        FileSyncManager fsm =
+                new FileSyncManager(new ScriptedSerialPortManager(), new SettingsManager(true));
+
+        assertFalse(fsm.isSyncing());
+        assertFalse(fsm.wasManuallyDisconnected());
+        assertTrue(fsm.confirmCurrentRoleIfNeeded(true));
+        assertFalse(fsm.confirmCurrentRoleIfNeeded(false));
+        assertTrue(fsm.isRoleNegotiated());
+        assertTrue(fsm.isSender());
+    }
+
+    @Test
+    void disconnectWithoutNotifyMarksManualAndStopListeningLogsPendingWrites() throws Exception {
+        FileSyncManager fsm =
+                new FileSyncManager(new ScriptedSerialPortManager(), new SettingsManager(true));
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        PendingFileWriteService pending =
+                (PendingFileWriteService) field(fsm, "pendingFileWriteService");
+        pending.enqueue(tempDir.toFile(), "locked.txt", new byte[0], 0L, "in use");
+        events.clear();
+
+        fsm.disconnect(false);
+
+        assertTrue(fsm.wasManuallyDisconnected());
+        assertTrue(
+                events.stream()
+                        .anyMatch(
+                                e ->
+                                        e instanceof SyncEvent.LogEvent le
+                                                && le.getMessage()
+                                                        .contains("1 file(s) still locked")
+                                                && le.getMessage().contains("locked.txt")),
+                "pending writes are summarized on teardown, got: " + events);
+    }
+
+    @Test
+    void interleavedFrameOnlyDispatchesInlineSharedText() throws Exception {
+        FileSyncManager fsm =
+                new FileSyncManager(new ScriptedSerialPortManager(), new SettingsManager(true));
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        java.lang.reflect.Method dispatch =
+                FileSyncManager.class.getDeclaredMethod(
+                        "handleInterleavedFrameMessage", SyncProtocol.Message.class);
+        dispatch.setAccessible(true);
+
+        dispatch.invoke(fsm, new SyncProtocol.Message(SyncProtocol.CMD_HEARTBEAT, new String[0]));
+        dispatch.invoke(
+                fsm,
+                new SyncProtocol.Message(
+                        SyncProtocol.CMD_SHARED_TEXT, new String[] {"base64", "only-two"}));
+        assertTrue(events.isEmpty(), "other commands and short frames are ignored");
+
+        dispatch.invoke(
+                fsm,
+                new SyncProtocol.Message(
+                        SyncProtocol.CMD_SHARED_TEXT,
+                        new String[] {"9999999999999", "aGVsbG8=", "true"}));
+        assertTrue(events.stream().anyMatch(e -> e instanceof SyncEvent.SharedTextReceivedEvent));
+
+        // A malformed timestamp is swallowed without touching the event bus.
+        int before = events.size();
+        dispatch.invoke(
+                fsm,
+                new SyncProtocol.Message(
+                        SyncProtocol.CMD_SHARED_TEXT, new String[] {"not-a-number", "aGVsbG8="}));
+        assertEquals(before, events.size());
+    }
+
+    @Test
+    void simpleDelegatesPostErrorsAndSkipPendingWrites() {
+        FileSyncManager fsm =
+                new FileSyncManager(new ScriptedSerialPortManager(), new SettingsManager(true));
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+
+        fsm.sendDropFiles(List.of());
+        waitUntil(
+                () ->
+                        events.stream()
+                                .anyMatch(
+                                        e ->
+                                                e instanceof SyncEvent.ErrorEvent er
+                                                        && er.getMessage()
+                                                                .contains("nothing to send")),
+                Duration.ofSeconds(2));
+        fsm.skipPendingWrites(List.of("not-pending"));
+        fsm.initiateSync();
+        assertTrue(
+                events.stream()
+                        .anyMatch(
+                                e ->
+                                        e instanceof SyncEvent.ErrorEvent er
+                                                && er.getMessage().contains("disconnected")),
+                "initiateSync without a connection reports an error, got: " + events);
+        assertFalse(fsm.isRunning());
+    }
+
+    @Test
+    void cancelSyncOnIdleManagerClearsLineAndEpochGuardsHold() throws Exception {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+
+        fsm.cancelSync();
+
+        assertTrue(serial.getClearCalls() >= 1, "idle cancel drains stale bytes");
+        assertFalse(fsm.isTransferBusy());
+
+        // sendCancelNotificationAndClear returns immediately when the port epoch moved on.
+        int before = serial.getClearCalls();
+        java.lang.reflect.Method send =
+                FileSyncManager.class.getDeclaredMethod(
+                        "sendCancelNotificationAndClear", long.class);
+        send.setAccessible(true);
+        send.invoke(fsm, serial.currentEpoch() - 1);
+        assertEquals(before, serial.getClearCalls(), "stale epoch must not touch the new session");
+    }
+
+    @Test
+    void previewSyncGuardsThrowBeforeAnyWireExchange() throws Exception {
+        // Receiver: preview is sender-only.
+        FileSyncManager receiver =
+                new FileSyncManager(new ScriptedSerialPortManager(), new SettingsManager(true));
+        receiver.confirmCurrentRoleIfNeeded(false);
+        IllegalStateException asReceiver =
+                assertThrows(IllegalStateException.class, receiver::previewSync);
+        assertTrue(asReceiver.getMessage().contains("receiver"), asReceiver.getMessage());
+
+        // Sender, disconnected.
+        FileSyncManager disconnected =
+                new FileSyncManager(new ScriptedSerialPortManager(), new SettingsManager(true));
+        IllegalStateException offline =
+                assertThrows(IllegalStateException.class, disconnected::previewSync);
+        assertTrue(offline.getMessage().contains("disconnected"), offline.getMessage());
+
+        // Connected but role not negotiated yet.
+        FileSyncManager unnegotiated =
+                new FileSyncManager(new ScriptedSerialPortManager(), new SettingsManager(true));
+        ((ConnectionService) field(unnegotiated, "connectionService")).handleHeartbeat();
+        IllegalStateException noRole =
+                assertThrows(IllegalStateException.class, unnegotiated::previewSync);
+        assertTrue(noRole.getMessage().contains("role negotiation"), noRole.getMessage());
+
+        // Syncing already in progress.
+        FileSyncManager busy =
+                new FileSyncManager(new ScriptedSerialPortManager(), new SettingsManager(true));
+        busy.confirmCurrentRoleIfNeeded(true);
+        ((ConnectionService) field(busy, "connectionService")).handleHeartbeat();
+        AtomicBoolean syncing = (AtomicBoolean) field(busy, "syncing");
+        syncing.set(true);
+        IllegalStateException inProgress =
+                assertThrows(IllegalStateException.class, busy::previewSync);
+        assertTrue(
+                inProgress.getMessage().contains("already in progress"), inProgress.getMessage());
+        syncing.set(false);
+
+        // Connected, negotiated, idle, but no sync folder selected.
+        IllegalStateException noFolder =
+                assertThrows(IllegalStateException.class, busy::previewSync);
+        assertTrue(noFolder.getMessage().contains("select a sync folder"), noFolder.getMessage());
+    }
+
+    @Test
+    void notifyFolderChangeRespectsRoleConnectionAndMapping() throws Exception {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        SettingsManager settings = new SettingsManager(true);
+        FileSyncManager fsm = new FileSyncManager(serial, settings);
+
+        // Not connected yet: nothing is sent.
+        fsm.notifyFolderChange("C:/sender");
+        assertTrue(serial.getWrittenLines().isEmpty());
+
+        serial.open("COM_TEST");
+        ((ConnectionService) field(fsm, "connectionService")).handleHeartbeat();
+        settings.setRememberedFolderMapping("COM_TEST", "C:/sender", "C:/receiver");
+        fsm.notifyFolderChange("C:/sender");
+        String encodedReceiver = SyncProtocol.encodePathForProtocol("C:/receiver");
+        assertTrue(
+                serial.getWrittenLines().stream()
+                        .anyMatch(l -> l.contains("FOLDER_CHANGE") && l.contains(encodedReceiver)),
+                "mapped folder change should reach the wire, got: " + serial.getWrittenLines());
+
+        int count = serial.getWrittenLines().size();
+        fsm.notifyFolderChange("C:/other");
+        assertEquals(count, serial.getWrittenLines().size(), "unmapped sender sends nothing");
+
+        // Null port name falls back to the default mapping context.
+        ScriptedSerialPortManager unnamedSerial = new ScriptedSerialPortManager();
+        SettingsManager unnamedSettings = new SettingsManager(true);
+        unnamedSettings.setRememberedFolderMapping("", "C:/def-sender", "C:/def-receiver");
+        FileSyncManager unnamedManager = new FileSyncManager(unnamedSerial, unnamedSettings);
+        ((ConnectionService) field(unnamedManager, "connectionService")).handleHeartbeat();
+        unnamedManager.notifyFolderChange("C:/def-sender");
+        assertTrue(
+                unnamedSerial.getWrittenLines().stream().anyMatch(l -> l.contains("FOLDER_CHANGE")),
+                "null port name uses the default mapping context");
+
+        // Receiver never sends folder change notifications.
+        fsm.setIsSender(false);
+        int afterReceiver = serial.getWrittenLines().size();
+        fsm.notifyFolderChange("C:/sender");
+        assertEquals(afterReceiver, serial.getWrittenLines().size());
+    }
+
+    @Test
+    void folderContextRequestIsAnsweredWithEmptyOrNormalizedFolder() throws Exception {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        try {
+            fsm.startListening("TEST");
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+
+            serial.feedLine("[[SYNC:FOLDER_CONTEXT_REQ]]");
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(l -> l.contains("FOLDER_CONTEXT_DATA")),
+                    Duration.ofSeconds(5));
+
+            File folder = tempDir.resolve("ctx-folder").toFile();
+            folder.mkdirs();
+            fsm.setSyncFolder(folder);
+            String encoded =
+                    SyncProtocol.encodePathForProtocol(
+                            SettingsManager.normalizeFolderPath(folder.getAbsolutePath()));
+            serial.feedLine("[[SYNC:FOLDER_CONTEXT_REQ]]");
+            waitUntil(
+                    () -> serial.getWrittenLines().stream().anyMatch(l -> l.contains(encoded)),
+                    Duration.ofSeconds(5));
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    @Test
+    void folderChangeFramesAreHonoredOnlyByReceiverAndIdleLink() throws Exception {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        File target = tempDir.resolve("remote-folder").toFile();
+        target.mkdirs();
+        String encoded =
+                SyncProtocol.encodePathForProtocol(
+                        SettingsManager.normalizeFolderPath(target.getAbsolutePath()));
+        try {
+            startConnectedAsSender(fsm, serial);
+
+            serial.feedLine("[[SYNC:FOLDER_CHANGE:" + encoded + "]]");
+            Thread.sleep(200);
+            assertTrue(
+                    events.stream().noneMatch(e -> e instanceof SyncEvent.RemoteFolderChangedEvent),
+                    "sender ignores folder changes");
+            assertNull(fsm.getSyncFolder());
+
+            serial.feedLine("[[SYNC:DIRECTION_CHANGE:true]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.DirectionEvent de
+                                                            && !de.isSender()),
+                    Duration.ofSeconds(5));
+            assertFalse(fsm.isSender());
+
+            serial.feedLine("[[SYNC:FOLDER_CHANGE:" + encoded + "]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(e -> e instanceof SyncEvent.RemoteFolderChangedEvent),
+                    Duration.ofSeconds(5));
+            assertEquals(target.getAbsoluteFile(), fsm.getSyncFolder().getAbsoluteFile());
+
+            int before =
+                    (int)
+                            events.stream()
+                                    .filter(e -> e instanceof SyncEvent.RemoteFolderChangedEvent)
+                                    .count();
+            serial.feedLine(
+                    "[[SYNC:FOLDER_CHANGE:"
+                            + SyncProtocol.encodePathForProtocol(
+                                    tempDir.resolve("does-not-exist").toString())
+                            + "]]");
+            serial.feedLine("[[SYNC:FOLDER_CHANGE]]");
+            Thread.sleep(200);
+            assertEquals(
+                    before,
+                    (int)
+                            events.stream()
+                                    .filter(e -> e instanceof SyncEvent.RemoteFolderChangedEvent)
+                                    .count(),
+                    "missing and empty folder parameters are ignored");
+
+            AtomicBoolean syncing = (AtomicBoolean) field(fsm, "syncing");
+            syncing.set(true);
+            serial.feedLine("[[SYNC:DIRECTION_CHANGE:false]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.LogEvent le
+                                                            && le.getMessage()
+                                                                    .contains(
+                                                                            "Ignoring direction"
+                                                                                    + " change")),
+                    Duration.ofSeconds(5));
+            syncing.set(false);
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    @Test
+    void malformedAndMiscFramesAreHandledByListener() throws Exception {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        File folder = tempDir.resolve("frame-folder").toFile();
+        folder.mkdirs();
+        fsm.setSyncFolder(folder);
+        try {
+            startConnectedAsSender(fsm, serial);
+
+            serial.feedLine("[[SYNC:RENAME_REJECTED:old.txt:new.txt:target exists]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.LogEvent le
+                                                            && le.getMessage()
+                                                                    .contains(
+                                                                            "Remote rejected a rename"
+                                                                                    + " (old.txt ->"
+                                                                                    + " new.txt):"
+                                                                                    + " target"
+                                                                                    + " exists")),
+                    Duration.ofSeconds(5));
+
+            String legacyEncoded =
+                    Base64.getEncoder()
+                            .encodeToString("legacy text".getBytes(StandardCharsets.UTF_8));
+            serial.feedLine("[[SYNC:SHARED_TEXT:" + legacyEncoded + "]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.SharedTextReceivedEvent
+                                                            && "legacy text"
+                                                                    .equals(
+                                                                            ((SyncEvent
+                                                                                                    .SharedTextReceivedEvent)
+                                                                                            e)
+                                                                                    .getText())),
+                    Duration.ofSeconds(5));
+
+            String timestampedEncoded =
+                    Base64.getEncoder()
+                            .encodeToString("timestamped text".getBytes(StandardCharsets.UTF_8));
+            serial.feedLine("[[SYNC:SHARED_TEXT:9999999999999:" + timestampedEncoded + ":true]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.SharedTextReceivedEvent
+                                                            && "timestamped text"
+                                                                    .equals(
+                                                                            ((SyncEvent
+                                                                                                    .SharedTextReceivedEvent)
+                                                                                            e)
+                                                                                    .getText())),
+                    Duration.ofSeconds(5));
+
+            serial.feedLine("[[SYNC:SHARED_TEXT_DATA:1:true]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.ErrorEvent er
+                                                            && er.getMessage()
+                                                                    .equals(
+                                                                            "Invalid shared text"
+                                                                                    + " data"
+                                                                                    + " message")),
+                    Duration.ofSeconds(5));
+
+            serial.feedLine("[[SYNC:ERROR:remote boom]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.ErrorEvent er
+                                                            && er.getMessage()
+                                                                    .equals(
+                                                                            "Remote error: remote boom")),
+                    Duration.ofSeconds(5));
+
+            serial.feedLine("[[SYNC:ROLE_NEGOTIATE:abc:def]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.ErrorEvent er
+                                                            && er.getMessage()
+                                                                    .startsWith(
+                                                                            "Protocol parse error")),
+                    Duration.ofSeconds(5));
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(l -> l.contains("Protocol parse error")),
+                    Duration.ofSeconds(5));
+
+            serial.feedLine(
+                    "[[SYNC:FILE_CONTENT_REQ:"
+                            + SyncProtocol.encodePathForProtocol("../evil.txt")
+                            + "]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.ErrorEvent er
+                                                            && er.getMessage()
+                                                                    .startsWith(
+                                                                            "Invalid path in"
+                                                                                    + " content"
+                                                                                    + " request")),
+                    Duration.ofSeconds(5));
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    @Test
+    void incomingFileContentRequestForOversizedFileIsRefused() throws Exception {
+        File folder = tempDir.resolve("big-folder").toFile();
+        folder.mkdirs();
+        File big = new File(folder, "big.bin");
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(big, "rw")) {
+            raf.setLength(50L * 1024 * 1024 + 1);
+        }
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        try {
+            fsm.startListening("TEST");
+            serial.feedLine("[[SYNC:HEARTBEAT]]");
+            waitUntil(fsm::isConnectionAlive, Duration.ofSeconds(5));
+
+            serial.feedLine(
+                    "[[SYNC:FILE_CONTENT_REQ:"
+                            + SyncProtocol.encodePathForProtocol("big.bin")
+                            + "]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.LogEvent le
+                                                            && le.getMessage()
+                                                                    .contains(
+                                                                            "File too large for"
+                                                                                    + " content request:"
+                                                                                    + " big.bin")),
+                    Duration.ofSeconds(5));
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(
+                                            l -> l.contains("File too large for content request")),
+                    Duration.ofSeconds(5));
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    @Test
+    void fetchRemoteFileContent_malformedCompressedPayloadReportsFailure() throws Exception {
+        File folder = tempDir.resolve("bad-gzip").toFile();
+        folder.mkdirs();
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        try {
+            startConnectedAsSender(fsm, serial);
+            String encodedPath = SyncProtocol.encodePathForProtocol("remote.txt");
+            String bad =
+                    Base64.getEncoder()
+                            .encodeToString("not gzip data".getBytes(StandardCharsets.UTF_8));
+            Thread feeder =
+                    new Thread(
+                            () -> {
+                                waitUntil(
+                                        () ->
+                                                serial.getWrittenLines().stream()
+                                                        .anyMatch(
+                                                                l ->
+                                                                        l.contains(
+                                                                                "FILE_CONTENT_REQ")),
+                                        Duration.ofSeconds(5));
+                                serial.feedLine(
+                                        "[[SYNC:FILE_CONTENT_DATA:"
+                                                + encodedPath
+                                                + ":"
+                                                + bad
+                                                + ":true]]");
+                            });
+            feeder.start();
+
+            byte[] result = fsm.fetchRemoteFileContent("remote.txt");
+            feeder.join(5_000);
+
+            assertNull(result, "a corrupt compressed payload yields null, not content");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.LogEvent le
+                                                            && le.getMessage()
+                                                                    .contains(
+                                                                            "Failed to decompress file"
+                                                                                    + " content for"
+                                                                                    + " remote.txt")),
+                    Duration.ofSeconds(5));
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    private static Object field(Object target, String name) throws Exception {
+        java.lang.reflect.Field f = target.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(target);
     }
 
     private static void stopQuietly(FileSyncManager fsm) {

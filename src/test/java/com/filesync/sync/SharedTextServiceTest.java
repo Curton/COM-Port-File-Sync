@@ -470,6 +470,108 @@ class SharedTextServiceTest {
     }
 
     @Test
+    void flushIfIdleReportsSendFailureAndKeepsTheTextQueuedForRetry() {
+        TestSharedTextProtocol protocol = new TestSharedTextProtocol();
+        protocol.setSendFailure(new IOException("port gone"));
+        SimpleSyncEventBus eventBus = new SimpleSyncEventBus();
+        List<String> errors = new ArrayList<>();
+        List<SyncEvent> events = new ArrayList<>();
+        eventBus.register(events::add);
+        eventBus.register(
+                event -> {
+                    if (event instanceof SyncEvent.ErrorEvent errorEvent) {
+                        errors.add(errorEvent.getMessage());
+                    }
+                });
+        SharedTextService service =
+                new SharedTextService(
+                        protocol,
+                        eventBus,
+                        () -> true,
+                        () -> true,
+                        () -> false,
+                        () -> false,
+                        () -> true);
+
+        service.queueSharedText("retry me");
+
+        assertTrue(
+                errors.stream().anyMatch(m -> m.contains("Failed to send shared text: port gone")),
+                "the send failure must surface, got: " + errors);
+        assertTrue(protocol.getSentTexts().isEmpty());
+        assertNotNull(service.peek(), "the failed text stays queued for the next flush");
+        assertTrue(
+                events.stream().anyMatch(e -> e instanceof SyncEvent.SyncControlRefreshEvent),
+                "controls are refreshed even when the send fails");
+
+        protocol.setSendFailure(null);
+        service.flushIfIdle();
+
+        assertEquals(List.of("retry me"), protocol.getSentTexts());
+        assertNull(service.peek());
+    }
+
+    @Test
+    void flushIfIdleTreatsPeerCancelAsBenignAndKeepsTheText() {
+        TestSharedTextProtocol protocol = new TestSharedTextProtocol();
+        protocol.setSendFailure(new TransferCancelledException("cancelled by peer"));
+        SimpleSyncEventBus eventBus = new SimpleSyncEventBus();
+        List<String> logs = new ArrayList<>();
+        List<String> errors = new ArrayList<>();
+        eventBus.register(
+                event -> {
+                    if (event instanceof SyncEvent.LogEvent logEvent) {
+                        logs.add(logEvent.getMessage());
+                    } else if (event instanceof SyncEvent.ErrorEvent errorEvent) {
+                        errors.add(errorEvent.getMessage());
+                    }
+                });
+        SharedTextService service =
+                new SharedTextService(
+                        protocol,
+                        eventBus,
+                        () -> true,
+                        () -> true,
+                        () -> false,
+                        () -> false,
+                        () -> true);
+
+        service.queueSharedText("cancelled text");
+
+        assertTrue(logs.contains("cancelled by peer"), "peer cancel is logged benignly");
+        assertTrue(errors.isEmpty(), "a peer cancel is not an error, got: " + errors);
+        assertNotNull(service.peek(), "a cancelled send leaves the text queued");
+    }
+
+    @Test
+    void handleIncomingSharedTextDataIgnoresOlderTimestamps() {
+        TestSharedTextProtocol protocol = new TestSharedTextProtocol();
+        protocol.setReceivedSharedText("data text");
+        SimpleSyncEventBus eventBus = new SimpleSyncEventBus();
+        List<String> receivedText = new ArrayList<>();
+        eventBus.register(
+                event -> {
+                    if (event instanceof SyncEvent.SharedTextReceivedEvent sharedTextEvent) {
+                        receivedText.add(sharedTextEvent.getText());
+                    }
+                });
+        SharedTextService service =
+                new SharedTextService(
+                        protocol,
+                        eventBus,
+                        () -> true,
+                        () -> true,
+                        () -> false,
+                        () -> false,
+                        () -> true);
+
+        service.handleIncomingSharedText(500L, "newer", false);
+        service.handleIncomingSharedTextData(400L, false, 0, false);
+
+        assertEquals(List.of("newer"), receivedText, "an older data payload must be ignored");
+    }
+
+    @Test
     void clearPendingSharedTextResetsAcceptedTimestamp() {
         TestSharedTextProtocol protocol = new TestSharedTextProtocol();
         SimpleSyncEventBus eventBus = new SimpleSyncEventBus();
@@ -665,6 +767,7 @@ class SharedTextServiceTest {
         private String receivedSharedText = "";
         private IllegalArgumentException decodeFailure;
         private IOException receiveFailure;
+        private IOException sendFailure;
         private boolean receiveSharedTextDataWithLengthCalled;
         private int receivedSharedTextLength = -1;
 
@@ -677,6 +780,9 @@ class SharedTextServiceTest {
                 throws IOException {
             sending.set(true);
             try {
+                if (sendFailure != null) {
+                    throw sendFailure;
+                }
                 sentTexts.add(text);
                 sentAutoCopyFlags.add(autoCopyToClipboard);
                 if (beforeSendHook != null) {
@@ -732,6 +838,10 @@ class SharedTextServiceTest {
 
         private void setReceiveFailure(IOException receiveFailure) {
             this.receiveFailure = receiveFailure;
+        }
+
+        private void setSendFailure(IOException sendFailure) {
+            this.sendFailure = sendFailure;
         }
 
         private boolean wasReceiveSharedTextDataWithLengthCalled() {

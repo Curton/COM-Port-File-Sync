@@ -57,6 +57,21 @@ class CliMainTest {
         assertEquals(CliMain.EXIT_SUCCESS, CliMain.run(new String[] {"--version"}));
     }
 
+    @Test
+    void pluginRoutingPortLoadsDefaultPlugins(@TempDir Path tempDir) throws Exception {
+        Path folder = Files.createDirectories(tempDir.resolve("folder"));
+        CliSpec spec =
+                CliSpec.parse(
+                        new String[] {"send", "--port", "COM1", "--folder", folder.toString()},
+                        new SettingsManager(true));
+
+        SerialPortManager port = CliMain.pluginRoutingPort(spec);
+
+        assertTrue(
+                port instanceof RoutingPortManager,
+                "the test classpath declares a plugin, so the default registry is non-empty");
+    }
+
     /**
      * A port wired to conduits with no peer: no heartbeat ever arrives, so {@code --wait 1} runs
      * out and the session fails with exit code 1.

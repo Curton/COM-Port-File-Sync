@@ -221,4 +221,36 @@ class ConflictInfoTest {
         info.setLazyLocalFile(localFile.toFile());
         assertEquals("file content", info.getLocalContentAsString());
     }
+
+    @Test
+    void getLocalFileSizeFallsBackToLocalFileThenZero(@TempDir Path tempDir) throws IOException {
+        Path localFile = tempDir.resolve("size.txt");
+        Files.writeString(localFile, "12345");
+
+        ConflictInfo withInfo =
+                new ConflictInfo(
+                        "size.txt",
+                        new FileChangeDetector.FileInfo("size.txt", 100L, 0L, null),
+                        null,
+                        false,
+                        null);
+        assertEquals(100L, withInfo.getLocalFileSize(), "localInfo size wins when present");
+
+        ConflictInfo lazyOnly = new ConflictInfo("size.txt", null, null, false, null);
+        lazyOnly.setLazyLocalFile(localFile.toFile());
+        assertEquals(5L, lazyOnly.getLocalFileSize(), "no localInfo: falls back to file length");
+
+        ConflictInfo neither = new ConflictInfo("size.txt", null, null, false, null);
+        assertEquals(0L, neither.getLocalFileSize(), "no localInfo and no file: zero");
+    }
+
+    @Test
+    void lazyLoading_withoutAFileLeavesContentUnavailable() {
+        ConflictInfo info = new ConflictInfo("test.txt", null, null, false, "preloaded".getBytes());
+        info.setLazyLocalFile(null);
+
+        assertNull(info.getLocalContent());
+        assertFalse(info.isLocalContentAvailable());
+        assertEquals("", info.getLocalContentAsString());
+    }
 }

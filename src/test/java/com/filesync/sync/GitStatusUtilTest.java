@@ -136,6 +136,101 @@ class GitStatusUtilTest {
         assertEquals("a\tb.txt", GitStatusUtil.dequoteGitPath("\"a\\tb.txt\""));
     }
 
+    @Test
+    void dequoteQuotedPathWithNewlineAndCarriageReturnEscapes() {
+        assertEquals("a\nb\rc.txt", GitStatusUtil.dequoteGitPath("\"a\\nb\\rc.txt\""));
+    }
+
+    @Test
+    void dequoteQuotedPathWithShortAndFullOctalEscapes() {
+        assertEquals("A", GitStatusUtil.dequoteGitPath("\"\\101\""));
+        assertEquals("a\u0007b", GitStatusUtil.dequoteGitPath("\"a\\7b\""));
+        assertEquals("a\u003fb", GitStatusUtil.dequoteGitPath("\"a\\77b\""));
+    }
+
+    @Test
+    void dequoteQuotedPathStopsOctalRunAtNonOctalDigit() {
+        assertEquals("a\u0001xb", GitStatusUtil.dequoteGitPath("\"a\\1xb\""));
+    }
+
+    @Test
+    void dequoteQuotedPathKeepsUnknownEscapesVerbatim() {
+        assertEquals("aqb", GitStatusUtil.dequoteGitPath("\"a\\qb\""));
+    }
+
+    @Test
+    void dequoteQuotedPathFlushesEscapedBytesAtTheEnd() {
+        assertEquals("ab\t", GitStatusUtil.dequoteGitPath("\"ab\\t\""));
+        assertEquals("café", GitStatusUtil.dequoteGitPath("\"caf\\303\\251\""));
+    }
+
+    @Test
+    void dequoteQuotedPathWithTrailingBackslashNormalizesIt() {
+        assertEquals("a/", GitStatusUtil.dequoteGitPath("\"a\\\""));
+    }
+
+    @Test
+    void dequoteEmptyQuotedPathIsEmpty() {
+        assertEquals("", GitStatusUtil.dequoteGitPath("\"\""));
+    }
+
+    @Test
+    void getChangedFilesRejectsNullWorkingDir() {
+        IOException ex =
+                assertThrows(IOException.class, () -> GitStatusUtil.getChangedFiles(null, 1000L));
+        assertTrue(ex.getMessage().contains("workingDir is null"), ex.getMessage());
+        assertThrows(IOException.class, () -> GitStatusUtil.getChangedFiles(null));
+    }
+
+    @Test
+    void isProgramUnavailableRejectsMessagesWithoutErrorCode() {
+        assertFalse(
+                GitStatusUtil.isProgramUnavailable(
+                        new IOException("Cannot run program \"git\": something else")));
+        assertFalse(GitStatusUtil.isProgramUnavailable(new IOException("plain failure")));
+    }
+
+    @Test
+    void getChangedFilesAbortsWhenInterrupted(@TempDir Path tempDir) throws Exception {
+        assumeTrue(isGitAvailable(), "git is not installed; skipping integration test");
+        File repo = tempDir.toFile();
+        runGit(repo, "init");
+        Thread.currentThread().interrupt();
+        try {
+            IOException ex =
+                    assertThrows(
+                            IOException.class,
+                            () -> GitStatusUtil.getChangedFiles(repo, DEFAULT_TIMEOUT_FOR_TEST));
+            assertTrue(ex.getMessage().contains("interrupted"), ex.getMessage());
+        } finally {
+            Thread.interrupted(); // clear the interrupt flag for the remaining tests
+        }
+    }
+
+    private static final long DEFAULT_TIMEOUT_FOR_TEST = 5000L;
+
+    @Test
+    void relativizeReturnsEmptyWhenWorkingDirIsOutsideTheRepoTree(@TempDir Path tempDir) {
+        Path repoRoot = tempDir.resolve("repo");
+        Path outside = tempDir.resolve("other");
+        assertEquals(
+                Set.of(), GitStatusUtil.relativizeToWorkingDir(Set.of("a.txt"), repoRoot, outside));
+    }
+
+    @Test
+    void startGitProcessUsesPlainGitWhenAvailable(@TempDir Path tempDir) throws Exception {
+        assumeTrue(isGitAvailable(), "git is not installed; skipping");
+        Process process =
+                GitStatusUtil.startGitProcess(List.of("--version"), tempDir.toFile(), List.of());
+        try {
+            assertNotNull(process);
+            assertEquals("git", GitStatusUtil.lastUsedExecutable());
+            assertTrue(process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS));
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
     // ---- relativizeToWorkingDir: repo-root -> working-dir path conversion ----
 
     @Test

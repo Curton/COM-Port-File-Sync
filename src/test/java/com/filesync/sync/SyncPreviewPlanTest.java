@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
@@ -349,5 +350,85 @@ class SyncPreviewPlanTest {
                         new LinkedHashSet<>(List.of("cand.bin", "normal.txt")), null, null, null);
 
         assertEquals(Set.of("cand.bin"), filtered.getDeltaCandidatePaths());
+    }
+
+    @Test
+    void fullConstructorAcceptsNullCollections() {
+        SyncPreviewPlan plan =
+                new SyncPreviewPlan(
+                        null, null, null, null, 0L, false, null, null, null, null, null, null,
+                        null);
+
+        assertTrue(plan.getFilesToTransfer().isEmpty());
+        assertTrue(plan.getEmptyDirectoriesToCreate().isEmpty());
+        assertTrue(plan.getFilesToDelete().isEmpty());
+        assertTrue(plan.getEmptyDirectoriesToDelete().isEmpty());
+        assertTrue(plan.getConflicts().isEmpty());
+        assertTrue(plan.getDeltaCandidatePaths().isEmpty());
+        assertTrue(plan.getAppendResumablePaths().isEmpty());
+        assertTrue(plan.getExistingRemotePaths().isEmpty());
+        assertTrue(plan.getLocalFileInfos().isEmpty());
+        assertTrue(plan.getRenames().isEmpty());
+        assertEquals(0, plan.getTotalOperations());
+    }
+
+    @Test
+    void createFilteredPlanWithNullRenameSelectionKeepsAllRenames() {
+        FileChangeDetector.FileRename rename =
+                new FileChangeDetector.FileRename("old.txt", "new.txt", 10L, 5L, "md5");
+        FileChangeDetector.FileRename other =
+                new FileChangeDetector.FileRename("a.txt", "b.txt", 10L, 5L, "md5");
+        SyncPreviewPlan plan =
+                new SyncPreviewPlan(
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        0L,
+                        false,
+                        List.of(),
+                        Set.of(),
+                        Set.of(),
+                        Set.of(),
+                        Map.of(),
+                        Map.of(),
+                        List.of(rename, other));
+
+        SyncPreviewPlan all = plan.createFilteredPlan(Set.of(), Set.of(), Set.of(), Set.of(), null);
+        assertEquals(2, all.getRenames().size());
+
+        SyncPreviewPlan onlyNew =
+                plan.createFilteredPlan(Set.of(), Set.of(), Set.of(), Set.of(), Set.of("new.txt"));
+        assertEquals(List.of(rename), onlyNew.getRenames());
+
+        SyncPreviewPlan noRenamesPlan =
+                new SyncPreviewPlan(List.of(), List.of(), List.of(), List.of(), 0L, false);
+        assertTrue(
+                noRenamesPlan
+                        .createFilteredPlan(
+                                Set.of(), Set.of(), Set.of(), Set.of(), Set.of("new.txt"))
+                        .getRenames()
+                        .isEmpty());
+    }
+
+    @Test
+    void createFilteredPlanWithNullSelectionStillDropsSkippedConflicts() {
+        FileChangeDetector.FileInfo keep = new FileChangeDetector.FileInfo("keep.txt", 10, 0, "a");
+        FileChangeDetector.FileInfo skip = new FileChangeDetector.FileInfo("skip.txt", 10, 0, "b");
+        ConflictInfo conflict = new ConflictInfo("skip.txt", skip, skip, false, "x".getBytes());
+        conflict.setResolution(ConflictInfo.Resolution.SKIP);
+        SyncPreviewPlan plan =
+                new SyncPreviewPlan(
+                        List.of(keep, skip),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        20L,
+                        false,
+                        List.of(conflict));
+
+        SyncPreviewPlan filtered = plan.createFilteredPlan(null, null, null, null);
+
+        assertEquals(List.of(keep), filtered.getFilesToTransfer());
     }
 }

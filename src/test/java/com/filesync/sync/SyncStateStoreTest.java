@@ -262,4 +262,50 @@ class SyncStateStoreTest {
             CacheLocations.clearOverrideForTest();
         }
     }
+
+    @Test
+    void confirmAllNullAndForgetDeliveredOfUnknownPathAreNoOps() {
+        SyncStateStore store = new SyncStateStore(stateFile());
+        store.confirmAll(null);
+        store.forgetDelivered("never-seen.txt");
+        store.confirm("base-only.txt", "md5-base", 3L);
+        store.forgetDelivered("base-only.txt");
+
+        assertEquals("md5-base", store.base("base-only.txt").md5());
+        assertNull(store.delivered("base-only.txt"));
+    }
+
+    @Test
+    void stateFileWithoutSchemaVersionStartsEmpty() throws IOException {
+        Files.writeString(
+                stateFile().toPath(),
+                "{\"entries\":{\"file.txt\":{\"md5\":\"md5-a\",\"size\":1}}}");
+
+        SyncStateStore store = new SyncStateStore(stateFile());
+
+        assertNull(store.base("file.txt"), "a file without schemaVersion must be discarded");
+    }
+
+    @Test
+    void stateFileWithNullEntriesStartsEmpty() throws IOException {
+        Files.writeString(stateFile().toPath(), "{\"schemaVersion\":1,\"entries\":null}");
+
+        SyncStateStore store = new SyncStateStore(stateFile());
+
+        assertNull(store.base("file.txt"));
+        store.confirm("file.txt", "md5-a", 1L);
+        assertEquals("md5-a", store.base("file.txt").md5());
+    }
+
+    @Test
+    void flushFailureIsSwallowedAndKeepsTheStoreUsable() throws IOException {
+        Path directoryAtStatePath = tempDir.resolve("state-dir");
+        Files.createDirectories(directoryAtStatePath);
+        SyncStateStore store = new SyncStateStore(directoryAtStatePath.toFile());
+        store.confirm("file.txt", "md5-a", 1L);
+
+        store.flush(); // the move onto a directory fails; the store must not throw
+
+        assertEquals("md5-a", store.base("file.txt").md5());
+    }
 }

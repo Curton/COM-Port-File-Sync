@@ -143,6 +143,64 @@ class DropArchiveUtilTest {
         assertFalse(Files.exists(tree), "the tree including nested content is gone");
     }
 
+    @Test
+    void deleteRecursivelyIgnoresNullAndMissingPaths() {
+        DropArchiveUtil.deleteRecursively(null);
+        DropArchiveUtil.deleteRecursively(tempDir.resolve("never-existed").toFile());
+        assertFalse(Files.exists(tempDir.resolve("never-existed")));
+    }
+
+    @Test
+    void writeDropArchiveRejectsNullOrEmptySelection() {
+        File archive = tempDir.resolve("empty.zip").toFile();
+        IOException nullEx =
+                assertThrows(
+                        IOException.class, () -> DropArchiveUtil.writeDropArchive(null, archive));
+        assertTrue(nullEx.getMessage().contains("No items"), nullEx.getMessage());
+        IOException emptyEx =
+                assertThrows(
+                        IOException.class,
+                        () -> DropArchiveUtil.writeDropArchive(List.of(), archive));
+        assertTrue(emptyEx.getMessage().contains("No items"), emptyEx.getMessage());
+    }
+
+    @Test
+    void duplicateFolderNamesAndExtensionlessFilesAreDisambiguated() throws Exception {
+        Path firstDir = Files.createDirectories(tempDir.resolve("one/docs"));
+        Files.writeString(firstDir.resolve("a.txt"), "first-dir");
+        Path secondDir = Files.createDirectories(tempDir.resolve("two/docs"));
+        Files.writeString(secondDir.resolve("b.txt"), "second-dir");
+        Path firstNoExt = Files.createDirectories(tempDir.resolve("one/x")).resolve("README");
+        Files.writeString(firstNoExt, "first-readme");
+        Path secondNoExt = Files.createDirectories(tempDir.resolve("two/x")).resolve("README");
+        Files.writeString(secondNoExt, "second-readme");
+
+        File archive = tempDir.resolve("dup-folders.zip").toFile();
+        DropArchiveUtil.writeDropArchive(
+                List.of(
+                        firstDir.toFile(),
+                        secondDir.toFile(),
+                        firstNoExt.toFile(),
+                        secondNoExt.toFile()),
+                archive);
+
+        File extracted = DropArchiveUtil.extractArchive(archive, tempDir.resolve("out").toFile());
+        assertEquals("first-dir", Files.readString(extracted.toPath().resolve("docs/a.txt")));
+        assertEquals("second-dir", Files.readString(extracted.toPath().resolve("docs (2)/b.txt")));
+        assertEquals("first-readme", Files.readString(extracted.toPath().resolve("README")));
+        assertEquals("second-readme", Files.readString(extracted.toPath().resolve("README (2)")));
+    }
+
+    @Test
+    void blankArchiveEntryNamesAreSkipped() throws Exception {
+        File archive = tempDir.resolve("blank-entry.zip").toFile();
+        writeZipEntries(archive, "keep.txt", "kept", " ", "ignored");
+
+        File extracted = DropArchiveUtil.extractArchive(archive, tempDir.resolve("out").toFile());
+
+        assertEquals("kept", Files.readString(extracted.toPath().resolve("keep.txt")));
+    }
+
     private static void writeZipEntries(File zipFile, String... entryNamesAndContents)
             throws IOException {
         try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(zipFile))) {
