@@ -16,6 +16,7 @@ import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import javax.swing.ButtonGroup;
 import javax.swing.JButton;
@@ -393,8 +394,8 @@ public class TextMergePanel extends JPanel implements ConflictChoicePanel {
             return List.of(new MergeSegment(localContent, null));
         }
 
-        String[] localLines = localContent.split("\n", -1);
-        String[] remoteLines = remoteContent.split("\n", -1);
+        String[] localLines = splitContentLines(localContent);
+        String[] remoteLines = splitContentLines(remoteContent);
         List<MergeSegment> segments = new ArrayList<>();
 
         // Collect all changed line numbers from local and remote
@@ -461,6 +462,23 @@ public class TextMergePanel extends JPanel implements ConflictChoicePanel {
         }
 
         return segments;
+    }
+
+    /**
+     * Splits file content into real lines. Unlike {@code split("\n", -1)}, an empty file yields no
+     * lines and the empty element after a trailing newline is not treated as an extra line;
+     * emitting that phantom line as {@code "" + "\n"} is what added blank lines around conflicts.
+     * Internal blank lines are preserved because only one trailing element is dropped.
+     */
+    private static String[] splitContentLines(String content) {
+        if (content == null || content.isEmpty()) {
+            return new String[0];
+        }
+        String[] lines = content.split("\n", -1);
+        if (lines.length > 1 && lines[lines.length - 1].isEmpty()) {
+            return Arrays.copyOf(lines, lines.length - 1);
+        }
+        return lines;
     }
 
     public Resolution getResolution() {

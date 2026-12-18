@@ -14,7 +14,7 @@ import java.util.regex.Pattern;
  * combined log" feature. Lines are tagged with [LOCAL]/[REMOTE]. When both sides logged a TIME-SYNC
  * marker (written when a sync starts), the remote timestamps are shifted by the measured clock
  * offset so the two machines' logs interleave correctly despite clock differences; without markers
- * the merge falls back to raw time-of-day ordering.
+ * the merge falls back to time-of-day ordering, still unwrapping entries that cross midnight.
  */
 public final class CombinedLogMerger {
     public static final String LOCAL_TAG = "[LOCAL] ";
@@ -22,6 +22,15 @@ public final class CombinedLogMerger {
 
     private static final int SOURCE_LOCAL = 0;
     private static final int SOURCE_REMOTE = 1;
+
+    private static final int DAY_SECONDS = 24 * 60 * 60;
+
+    /**
+     * A backward jump at least this large is treated as crossing midnight rather than as a couple
+     * of entries logged out of order; logs have second resolution and entries are appended in
+     * order, so a real midnight wrap drops the time-of-day by nearly a full day.
+     */
+    private static final int MIDNIGHT_ROLLOVER_SECONDS = DAY_SECONDS / 2;
 
     private static final Pattern TIMESTAMP_PREFIX =
             Pattern.compile("^\\[(\\d{2}):(\\d{2}):(\\d{2})\\]\\s?(.*)$");
@@ -35,27 +44,35 @@ public final class CombinedLogMerger {
      * @return the merged text with a trailing newline
      */
     public static String merge(String localText, String remoteText) {
-        List<Entry> localEntries = parseEntries(localText, SOURCE_LOCAL);
-        List<Entry> remoteEntries = parseEntries(remoteText, SOURCE_REMOTE);
-        MarkerInfo localMarker = findMarkerInfo(localText);
-        MarkerInfo remoteMarker = findMarkerInfo(remoteText);
+        ParsedLog local = parseLog(localText, SOURCE_LOCAL);
+        ParsedLog remote = parseLog(remoteText, SOURCE_REMOTE);
 
-        List<Entry> all = new ArrayList<>(localEntries.size() + remoteEntries.size());
-        all.addAll(localEntries);
-        all.addAll(remoteEntries);
+        List<Entry> all = new ArrayList<>(local.entries.size() + remote.entries.size());
+        all.addAll(local.entries);
+        all.addAll(remote.entries);
 
-        if (localMarker != null && remoteMarker != null) {
+        if (local.marker != null && remote.marker != null) {
             // The local marker epoch anchors the merged timeline; each entry's offset from its own
-            // side's marker time-of-day is measured in seconds, which is skew-free. Using the
-            // remote marker epoch directly would shift remote entries by the full clock offset.
+            // side's marker is measured on that side's unwrapped timeline (day rollovers
+            // included), which is skew-free. Using the remote marker epoch directly would shift
+            // remote entries by the full clock offset.
+            long anchorEpochMs = local.marker.epochMs;
             for (Entry entry : all) {
-                MarkerInfo anchor = entry.source == SOURCE_LOCAL ? localMarker : remoteMarker;
+                MarkerInfo anchor = entry.source == SOURCE_LOCAL ? local.marker : remote.marker;
                 entry.sortKeyMs =
-                        localMarker.epochMs + (entry.secondsOfDay - anchor.secondsOfDay) * 1000L;
+                        anchorEpochMs + (entry.unwrappedSeconds - anchor.unwrappedSeconds) * 1000L;
             }
         } else {
+            // Without markers both logs start at their own first entry's day; shift the remote
+            // timeline by whole days so its range lines up with the local one (e.g. when one side
+            // only has entries from after midnight and the other still has pre-midnight ones).
+            long remoteDayShiftSeconds = alignmentShiftSeconds(local.entries, remote.entries);
             for (Entry entry : all) {
-                entry.sortKeyMs = entry.secondsOfDay * 1000L;
+                long timelineSeconds = entry.unwrappedSeconds;
+                if (entry.source == SOURCE_REMOTE) {
+                    timelineSeconds += remoteDayShiftSeconds;
+                }
+                entry.sortKeyMs = timelineSeconds * 1000L;
             }
         }
 
@@ -77,8 +94,8 @@ public final class CombinedLogMerger {
      * last TIME-SYNC marker of each log. Returns null when either side has no marker.
      */
     public static Long computeClockOffsetMs(String localText, String remoteText) {
-        MarkerInfo localMarker = findMarkerInfo(localText);
-        MarkerInfo remoteMarker = findMarkerInfo(remoteText);
+        MarkerInfo localMarker = parseLog(localText, SOURCE_LOCAL).marker;
+        MarkerInfo remoteMarker = parseLog(remoteText, SOURCE_REMOTE).marker;
         if (localMarker == null || remoteMarker == null) {
             return null;
         }
@@ -92,26 +109,65 @@ public final class CombinedLogMerger {
         return "combined_log_" + new SimpleDateFormat("yyyyMMdd_HHmmss").format(now) + ".txt";
     }
 
-    private static List<Entry> parseEntries(String text, int source) {
+    /**
+     * Whole-day shift (in seconds) to add to the remote timeline so its time range best aligns with
+     * the local one. Both logs only carry time-of-day values, so aligning their midpoints picks the
+     * day offset that makes the two logs overlap instead of landing a remote log that starts after
+     * midnight before the local log's previous-day entries.
+     */
+    private static long alignmentShiftSeconds(List<Entry> localEntries, List<Entry> remoteEntries) {
+        if (localEntries.isEmpty() || remoteEntries.isEmpty()) {
+            return 0;
+        }
+        long localMidpoint = midpointSeconds(localEntries);
+        long remoteMidpoint = midpointSeconds(remoteEntries);
+        long difference = localMidpoint - remoteMidpoint;
+        return Math.round((double) difference / DAY_SECONDS) * DAY_SECONDS;
+    }
+
+    private static long midpointSeconds(List<Entry> entries) {
+        long min = Long.MAX_VALUE;
+        long max = Long.MIN_VALUE;
+        for (Entry entry : entries) {
+            min = Math.min(min, entry.unwrappedSeconds);
+            max = Math.max(max, entry.unwrappedSeconds);
+        }
+        return (min + max) / 2;
+    }
+
+    private static ParsedLog parseLog(String text, int source) {
         List<Entry> entries = new ArrayList<>();
-        if (text == null || text.isEmpty()) {
-            return entries;
-        }
-        for (String line : text.split("\r?\n", -1)) {
-            if (line.isEmpty()) {
-                continue;
+        MarkerInfo lastMarker = null;
+        if (text != null && !text.isEmpty()) {
+            int dayOffsetSeconds = 0;
+            int previousSecondsOfDay = -1;
+            for (String line : text.split("\r?\n", -1)) {
+                if (line.isEmpty()) {
+                    continue;
+                }
+                Matcher matcher = TIMESTAMP_PREFIX.matcher(line);
+                if (matcher.matches()) {
+                    int secondsOfDay = secondsOfDay(matcher);
+                    if (previousSecondsOfDay >= 0
+                            && previousSecondsOfDay - secondsOfDay >= MIDNIGHT_ROLLOVER_SECONDS) {
+                        dayOffsetSeconds += DAY_SECONDS;
+                    }
+                    long unwrappedSeconds = (long) dayOffsetSeconds + secondsOfDay;
+                    entries.add(new Entry(source, line, unwrappedSeconds));
+                    previousSecondsOfDay = secondsOfDay;
+                    Long epochMs = TimeSyncMarker.parseEpochMs(matcher.group(4));
+                    if (epochMs != null) {
+                        lastMarker = new MarkerInfo(epochMs, unwrappedSeconds);
+                    }
+                } else if (!entries.isEmpty()) {
+                    Entry last = entries.get(entries.size() - 1);
+                    last.line = last.line + "\n" + line;
+                } else {
+                    entries.add(new Entry(source, line, 0));
+                }
             }
-            Matcher matcher = TIMESTAMP_PREFIX.matcher(line);
-            if (matcher.matches()) {
-                entries.add(new Entry(source, line, secondsOfDay(matcher)));
-            } else if (!entries.isEmpty()) {
-                Entry last = entries.get(entries.size() - 1);
-                last.line = last.line + "\n" + line;
-            } else {
-                entries.add(new Entry(source, line, 0));
-            }
         }
-        return entries;
+        return new ParsedLog(entries, lastMarker);
     }
 
     /** Parses the matcher's HH:mm:ss capture groups into seconds since midnight. */
@@ -121,46 +177,28 @@ public final class CombinedLogMerger {
                 + Integer.parseInt(matcher.group(3));
     }
 
-    /** Finds the last time-sync marker in a log text (epoch ms + its time-of-day seconds). */
-    private static MarkerInfo findMarkerInfo(String text) {
-        if (text == null || text.isEmpty()) {
-            return null;
-        }
-        MarkerInfo lastMarker = null;
-        for (String line : text.split("\r?\n", -1)) {
-            Matcher matcher = TIMESTAMP_PREFIX.matcher(line);
-            if (!matcher.matches()) {
-                continue;
-            }
-            Long epochMs = TimeSyncMarker.parseEpochMs(matcher.group(4));
-            if (epochMs == null) {
-                continue;
-            }
-            lastMarker = new MarkerInfo(epochMs, secondsOfDay(matcher));
-        }
-        return lastMarker;
-    }
+    private record ParsedLog(List<Entry> entries, MarkerInfo marker) {}
 
     private static final class Entry {
         final int source;
         String line;
-        final int secondsOfDay;
+        final long unwrappedSeconds;
         long sortKeyMs;
 
-        Entry(int source, String line, int secondsOfDay) {
+        Entry(int source, String line, long unwrappedSeconds) {
             this.source = source;
             this.line = line;
-            this.secondsOfDay = secondsOfDay;
+            this.unwrappedSeconds = unwrappedSeconds;
         }
     }
 
     private static final class MarkerInfo {
         final long epochMs;
-        final int secondsOfDay;
+        final long unwrappedSeconds;
 
-        MarkerInfo(long epochMs, int secondsOfDay) {
+        MarkerInfo(long epochMs, long unwrappedSeconds) {
             this.epochMs = epochMs;
-            this.secondsOfDay = secondsOfDay;
+            this.unwrappedSeconds = unwrappedSeconds;
         }
     }
 }

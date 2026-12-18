@@ -134,6 +134,56 @@ class LogControllerTest {
     }
 
     @Test
+    void logThenLogMarker_keepsMirrorInSameOrderAsDocument() throws Exception {
+        JTextArea area = new JTextArea();
+        LogController controller = new LogController(area);
+        controller.setDebugMode(false);
+
+        controller.log("regular message");
+        controller.logMarker("TIME-SYNC 2026-08-06 17:41:37.123 1764995400123");
+        flushEdt();
+
+        String documentText = documentText(area);
+        assertEquals(
+                controller.getLogText(),
+                documentText,
+                "Synchronous markers must not jump ahead of already queued lines in the mirror");
+        assertTrue(
+                documentText.indexOf("regular message") < documentText.indexOf("TIME-SYNC"),
+                "The marker must appear after the line logged before it");
+    }
+
+    @Test
+    void trimAfterLogAndLogMarker_keepsMirrorAndDocumentInSync() throws Exception {
+        JTextArea area = new JTextArea();
+        LogController controller = new LogController(area);
+        controller.setDebugMode(true);
+
+        final int prefillLines = 10_001;
+        StringBuilder bulk = new StringBuilder();
+        for (int i = 0; i < prefillLines; i++) {
+            bulk.append("[10:00:00] line ").append(i).append('\n');
+        }
+        final String bulkText = bulk.toString();
+        SwingUtilities.invokeAndWait(
+                () -> {
+                    area.append(bulkText);
+                    controller.appendToLogBuffer(bulkText);
+                });
+
+        controller.log("regular line");
+        controller.logMarker("TIME-SYNC 2026-08-06 17:41:37.123 1764995400123");
+        flushEdt();
+
+        String documentText = documentText(area);
+        assertEquals(controller.getLogText(), documentText);
+        assertTrue(documentText.endsWith("TIME-SYNC 2026-08-06 17:41:37.123 1764995400123\n"));
+        assertTrue(
+                documentText.indexOf("regular line") < documentText.indexOf("TIME-SYNC"),
+                "Ordering must survive trimming as well");
+    }
+
+    @Test
     void trim_toleratesDocumentRemoveFailure() throws Exception {
         JTextArea area = new JTextArea();
         area.setDocument(new FailingRemoveDocument());

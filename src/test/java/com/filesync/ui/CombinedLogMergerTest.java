@@ -194,6 +194,73 @@ class CombinedLogMergerTest {
     }
 
     @Test
+    void merge_withMarkers_ordersEntriesAcrossMidnightOnTheUnwrappedTimeline() {
+        String localText =
+                "[23:59:50] TIME-SYNC 2026-08-06 23:59:50.000 "
+                        + LOCAL_EPOCH
+                        + "\n"
+                        + "[23:59:55] Local before midnight\n"
+                        + "[00:00:05] Local after midnight\n";
+        String remoteText =
+                "[23:59:50] TIME-SYNC 2026-08-06 23:59:50.000 "
+                        + REMOTE_EPOCH
+                        + "\n"
+                        + "[23:59:52] Remote before midnight\n"
+                        + "[00:00:10] Remote after midnight\n";
+
+        List<String> lines = nonEmptyLines(CombinedLogMerger.merge(localText, remoteText));
+
+        assertEquals(6, lines.size());
+        assertEquals(
+                "[LOCAL] [23:59:50] TIME-SYNC 2026-08-06 23:59:50.000 " + LOCAL_EPOCH,
+                lines.get(0));
+        assertEquals(
+                "[REMOTE] [23:59:50] TIME-SYNC 2026-08-06 23:59:50.000 " + REMOTE_EPOCH,
+                lines.get(1),
+                "The remote marker anchors to local 23:59:50 (tie: LOCAL first)");
+        assertEquals("[REMOTE] [23:59:52] Remote before midnight", lines.get(2));
+        assertEquals("[LOCAL] [23:59:55] Local before midnight", lines.get(3));
+        assertEquals(
+                "[LOCAL] [00:00:05] Local after midnight",
+                lines.get(4),
+                "After-midnight local entries must follow the marker, not precede the prior day");
+        assertEquals("[REMOTE] [00:00:10] Remote after midnight", lines.get(5));
+    }
+
+    @Test
+    void merge_withoutMarkers_ordersBothSidesAcrossMidnight() {
+        String localText = "[23:59:58] Local before\n[00:00:02] Local after\n";
+        String remoteText = "[23:59:59] Remote before\n[00:00:01] Remote after\n";
+
+        List<String> lines = nonEmptyLines(CombinedLogMerger.merge(localText, remoteText));
+
+        assertEquals(4, lines.size());
+        assertEquals("[LOCAL] [23:59:58] Local before", lines.get(0));
+        assertEquals("[REMOTE] [23:59:59] Remote before", lines.get(1));
+        assertEquals("[REMOTE] [00:00:01] Remote after", lines.get(2));
+        assertEquals("[LOCAL] [00:00:02] Local after", lines.get(3));
+    }
+
+    @Test
+    void merge_withoutMarkers_alignsSingleSidedPostMidnightRemoteAfterLocalBeforeMidnight() {
+        String localText = "[23:59:59] Local before\n[00:00:05] Local after\n";
+        String remoteText = "[00:00:01] Remote after\n";
+
+        List<String> lines = nonEmptyLines(CombinedLogMerger.merge(localText, remoteText));
+
+        assertEquals(3, lines.size());
+        assertEquals("[LOCAL] [23:59:59] Local before", lines.get(0));
+        assertEquals("[REMOTE] [00:00:01] Remote after", lines.get(1));
+        assertEquals("[LOCAL] [00:00:05] Local after", lines.get(2));
+    }
+
+    @Test
+    void merge_localEmpty_onlyRemoteLinesTagged() {
+        List<String> lines = nonEmptyLines(CombinedLogMerger.merge("", "[10:00:01] Remote only\n"));
+        assertEquals(List.of("[REMOTE] [10:00:01] Remote only"), lines);
+    }
+
+    @Test
     void buildFileName_usesTimestampPattern() {
         String fileName = CombinedLogMerger.buildFileName(new Date(1764995400000L));
         assertTrue(

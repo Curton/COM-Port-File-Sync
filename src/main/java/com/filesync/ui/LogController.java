@@ -29,6 +29,12 @@ public class LogController {
      */
     private final StringBuffer logBuffer = new StringBuffer();
 
+    /**
+     * Serialises buffer appends with their matching UI updates so the buffer, the document and the
+     * pending EDT queue always carry lines in the same order.
+     */
+    private final Object logLock = new Object();
+
     public LogController(JTextArea logTextArea) {
         this.logTextArea = logTextArea;
     }
@@ -56,13 +62,7 @@ public class LogController {
         if (!debugModeEnabled && message.contains(DEBUG_PREFIX)) {
             return;
         }
-        String line = timestampedLine(message);
-        appendToSessionLog(line);
-        SwingUtilities.invokeLater(
-                () -> {
-                    appendToLogBuffer(line);
-                    appendLineToUi(line);
-                });
+        emitLine(timestampedLine(message));
     }
 
     /**
@@ -71,10 +71,21 @@ public class LogController {
      * marker must be visible in {@link #getLogText()} immediately, without waiting for the EDT.
      */
     public void logMarker(String message) {
-        String line = timestampedLine(message);
-        appendToSessionLog(line);
-        appendToLogBuffer(line);
-        SwingUtilities.invokeLater(() -> appendLineToUi(line));
+        emitLine(timestampedLine(message));
+    }
+
+    /**
+     * Appends the line to the mirror before queueing the UI update, with both steps in the same
+     * critical section so concurrent {@code log}/{@code logMarker} callers cannot reorder the
+     * mirror relative to the EDT queue (which would make the mirror diverge from the document,
+     * especially once trimming starts deleting from the front).
+     */
+    private void emitLine(String line) {
+        synchronized (logLock) {
+            appendToSessionLog(line);
+            appendToLogBuffer(line);
+            SwingUtilities.invokeLater(() -> appendLineToUi(line));
+        }
     }
 
     /**
@@ -108,7 +119,10 @@ public class LogController {
     }
 
     void trimLogBuffer(int charCount) {
-        logBuffer.delete(0, charCount);
+        int toDelete = Math.min(Math.max(charCount, 0), logBuffer.length());
+        if (toDelete > 0) {
+            logBuffer.delete(0, toDelete);
+        }
     }
 
     public void logDebug(String message) {
@@ -127,6 +141,8 @@ public class LogController {
             int linesToTrim = lineCount - MAX_LOG_LINES;
             int endOffset = logTextArea.getLineEndOffset(linesToTrim - 1);
             logTextArea.getDocument().remove(0, endOffset);
+            // The mirror is kept as the exact prefix-plus-pending-lines copy of the document, so
+            // removing the same leading characters keeps getLogText() in lockstep with the UI.
             trimLogBuffer(endOffset);
         } catch (BadLocationException ex) {
             // Ignore trimming failure and keep all log lines.

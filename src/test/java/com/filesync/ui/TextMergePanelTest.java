@@ -218,6 +218,57 @@ class TextMergePanelTest {
         assertTrue(afterConflict.contains("line100"), "Line 100 should appear after conflict");
     }
 
+    /** An empty local file must not contribute a phantom blank line to the conflict block. */
+    @Test
+    void buildFullFileGitStyleMergeContent_emptyLocal_hasNoExtraBlankLine() throws Exception {
+        ConflictInfo conflict = createConflictInfo("", "remote line\n");
+        TextMergePanel panel = new TextMergePanel(conflict);
+
+        String result = invokeBuildFullFileGitStyleMergeContent(panel, conflict);
+
+        assertEquals(
+                "<<<<<<< LOCAL\n=======\nremote line\n>>>>>>> REMOTE\n",
+                result,
+                "Empty local side must not emit a blank line before the separator");
+    }
+
+    /** An empty remote file must not contribute a phantom blank line either. */
+    @Test
+    void buildFullFileGitStyleMergeContent_emptyRemote_hasNoExtraBlankLine() throws Exception {
+        ConflictInfo conflict = createConflictInfo("local line\n", "");
+        TextMergePanel panel = new TextMergePanel(conflict);
+
+        String result = invokeBuildFullFileGitStyleMergeContent(panel, conflict);
+
+        assertEquals(
+                "<<<<<<< LOCAL\nlocal line\n=======\n>>>>>>> REMOTE\n",
+                result,
+                "Empty remote side must not emit a blank line after the separator");
+    }
+
+    /** Newline-terminated files must not gain a trailing blank line around conflicts. */
+    @Test
+    void buildFullFileGitStyleMergeContent_newlineTerminatedFiles_noTrailingBlankLine()
+            throws Exception {
+        ConflictInfo conflict = createConflictInfo("a\nb\n", "a\nc\n");
+        TextMergePanel panel = new TextMergePanel(conflict);
+
+        String result = invokeBuildFullFileGitStyleMergeContent(panel, conflict);
+
+        assertEquals("a\n<<<<<<< LOCAL\nb\n=======\nc\n>>>>>>> REMOTE\n", result);
+    }
+
+    /** Internal blank lines remain part of the file content. */
+    @Test
+    void buildFullFileGitStyleMergeContent_preservesInternalBlankLines() throws Exception {
+        ConflictInfo conflict = createConflictInfo("a\n\nb\n", "a\n\nc\n");
+        TextMergePanel panel = new TextMergePanel(conflict);
+
+        String result = invokeBuildFullFileGitStyleMergeContent(panel, conflict);
+
+        assertEquals("a\n\n<<<<<<< LOCAL\nb\n=======\nc\n>>>>>>> REMOTE\n", result);
+    }
+
     // Helper methods
 
     /**
