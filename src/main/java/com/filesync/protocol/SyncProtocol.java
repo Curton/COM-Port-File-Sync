@@ -2306,23 +2306,28 @@ public class SyncProtocol {
      * inline within the protocol message.
      *
      * @param relativePath the relative path of the file being sent
-     * @param content the file content bytes
+     * @param content the file content bytes; GZIP-compressed when {@code compressed} is true
+     * @param compressed whether {@code content} is GZIP-compressed
      */
-    public void sendFileContentResponse(String relativePath, byte[] content) throws IOException {
+    public void sendFileContentResponse(String relativePath, byte[] content, boolean compressed)
+            throws IOException {
         String encoded = encodePathForProtocol(relativePath);
         String contentBase64 = BASE64_ENCODER.encodeToString(content);
-        sendCommand(CMD_FILE_CONTENT_DATA, encoded, contentBase64);
+        sendCommand(CMD_FILE_CONTENT_DATA, encoded, contentBase64, String.valueOf(compressed));
     }
 
     /**
      * Send file content via XMODEM for conflict resolution (large files). Sends a
-     * CMD_FILE_CONTENT_XFER with the file size, waits for ACK, then transfers via XMODEM.
+     * CMD_FILE_CONTENT_XFER with the payload size and compression flag, waits for ACK, then
+     * transfers via XMODEM.
      *
-     * @param data the file content bytes
-     * @param fileSize the exact file size in bytes
+     * @param data the payload bytes to put on the wire (compressed when {@code compressed} is true)
+     * @param fileSize the exact wire payload size in bytes
+     * @param compressed whether {@code data} is GZIP-compressed
      */
-    public void sendFileContentViaXmodem(byte[] data, int fileSize) throws IOException {
-        sendCommand(CMD_FILE_CONTENT_XFER, String.valueOf(fileSize));
+    public void sendFileContentViaXmodem(byte[] data, int fileSize, boolean compressed)
+            throws IOException {
+        sendCommand(CMD_FILE_CONTENT_XFER, String.valueOf(fileSize), String.valueOf(compressed));
         waitForCommand(CMD_ACK);
         sendXmodemPayload(
                 data,
@@ -2333,8 +2338,9 @@ public class SyncProtocol {
     /**
      * Receive file content via XMODEM for conflict resolution. Sends ACK, then receives via XMODEM.
      *
-     * @param expectedSize the expected file size in bytes
-     * @return the file content bytes
+     * @param expectedSize the expected wire payload size in bytes
+     * @return the file content bytes as carried on the wire (still compressed if the sender flagged
+     *     it so)
      */
     public byte[] receiveFileContentViaXmodem(int expectedSize) throws IOException {
         sendAck();

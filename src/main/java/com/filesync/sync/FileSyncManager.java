@@ -40,7 +40,10 @@ public class FileSyncManager {
      */
     private static final long DISCONNECT_NOTICE_TIMEOUT_MS = 1000;
 
-    /** Files above this size use XMODEM instead of inline Base64 for content requests. */
+    /**
+     * Wire payloads above this size use XMODEM instead of inline Base64 for content requests. The
+     * comparison is made on the payload that actually travels, i.e. after compression.
+     */
     private static final long XMODEM_CONTENT_THRESHOLD = 64 * 1024;
 
     private final SerialPortManager serialPort;
@@ -760,7 +763,8 @@ public class FileSyncManager {
 
     /**
      * Fetch remote file content, reporting the transfer's completion percent to {@code progress}
-     * while it runs. Only an XMODEM content transfer reports (the peer switches to it above {@link
+     * while it runs. The content arrives compressed when compression shrinks it. Only an XMODEM
+     * content transfer reports (the peer switches to it when the wire payload exceeds {@link
      * #XMODEM_CONTENT_THRESHOLD}); an inline Base64 response is a single frame with no intermediate
      * progress events, so the sink stays silent for it.
      *
@@ -817,18 +821,22 @@ public class FileSyncManager {
                     if (SyncProtocol.CMD_FILE_CONTENT_DATA.equals(cmd)) {
                         String contentBase64 = msg.getParam(1);
                         if (contentBase64 != null && !contentBase64.isEmpty()) {
+                            byte[] payload = Base64.getDecoder().decode(contentBase64);
                             return PeerFetchMatch.matched(
-                                    Base64.getDecoder().decode(contentBase64));
+                                    decodeFileContent(
+                                            payload, msg.getParamAsBoolean(2), relativePath));
                         }
                         return PeerFetchMatch.matched(null);
                     }
                     if (SyncProtocol.CMD_FILE_CONTENT_XFER.equals(cmd)) {
-                        int fileSize = msg.getParamAsInt(0);
-                        byte[] content = protocol.receiveFileContentViaXmodem(fileSize);
+                        int payloadSize = msg.getParamAsInt(0);
+                        boolean compressed = msg.getParamAsBoolean(1);
+                        byte[] payload = protocol.receiveFileContentViaXmodem(payloadSize);
                         // XMODEM progress events disable the sync controls while the transfer is
                         // in flight; refresh them now that the transfer has completed.
                         eventBus.post(new SyncEvent.SyncControlRefreshEvent());
-                        return PeerFetchMatch.matched(content);
+                        return PeerFetchMatch.matched(
+                                decodeFileContent(payload, compressed, relativePath));
                     }
                     return PeerFetchMatch.notMatched();
                 },
@@ -839,6 +847,29 @@ public class FileSyncManager {
                 // after reconnecting. Log the failure instead of raising an ERROR that would
                 // also paint the progress bar red.
                 false);
+    }
+
+    /**
+     * Decode fetched file content: GZIP-decompress it when the peer flagged the payload as
+     * compressed, otherwise return it as received.
+     *
+     * @param payload the bytes as received (Base64-decoded or XMODEM payload)
+     * @param compressed whether the peer sent the payload GZIP-compressed
+     * @param relativePath path of the file, for error messages
+     * @return the file content bytes
+     */
+    private static byte[] decodeFileContent(byte[] payload, boolean compressed, String relativePath)
+            throws IOException {
+        if (!compressed) {
+            return payload;
+        }
+        try {
+            return CompressionUtil.decompress(payload);
+        } catch (IOException e) {
+            throw new IOException(
+                    "Failed to decompress file content for " + relativePath + ": " + e.getMessage(),
+                    e);
+        }
     }
 
     /**
@@ -1324,21 +1355,44 @@ public class FileSyncManager {
                                 return;
                             }
                             byte[] content = Files.readAllBytes(file.toPath());
-                            if (fileSize > XMODEM_CONTENT_THRESHOLD) {
+                            // Preview fetches use the same content-aware compression as regular
+                            // transfers; the compressed bytes are what travel on the wire.
+                            CompressionUtil.CompressedData payload =
+                                    CompressionUtil.compressIfBeneficial(relativePath, content);
+                            boolean compressed = payload.isCompressed();
+                            byte[] wireData = payload.getData();
+                            if (wireData.length > XMODEM_CONTENT_THRESHOLD) {
                                 eventBus.post(
                                         new SyncEvent.LogEvent(
                                                 "Sending large file via XMODEM: "
                                                         + relativePath
                                                         + " ("
-                                                        + fileSize
-                                                        + " bytes)"));
-                                protocol.sendFileContentViaXmodem(content, (int) fileSize);
+                                                        + wireData.length
+                                                        + " bytes"
+                                                        + (compressed
+                                                                ? ", compressed from " + fileSize
+                                                                : "")
+                                                        + ")"));
+                                protocol.sendFileContentViaXmodem(
+                                        wireData, wireData.length, compressed);
                                 // XMODEM progress events disable the sync controls while the
                                 // transfer is in flight; refresh them now that the transfer has
                                 // completed.
                                 eventBus.post(new SyncEvent.SyncControlRefreshEvent());
                             } else {
-                                protocol.sendFileContentResponse(relativePath, content);
+                                if (compressed) {
+                                    eventBus.post(
+                                            new SyncEvent.LogEvent(
+                                                    "Compressed file content: "
+                                                            + relativePath
+                                                            + " ("
+                                                            + fileSize
+                                                            + " -> "
+                                                            + wireData.length
+                                                            + " bytes)"));
+                                }
+                                protocol.sendFileContentResponse(
+                                        relativePath, wireData, compressed);
                             }
                         } catch (IOException e) {
                             eventBus.post(

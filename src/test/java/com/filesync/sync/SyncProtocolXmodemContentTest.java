@@ -23,7 +23,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Tests for the XMODEM content-transfer entry points on {@link SyncProtocol}: {@link
- * SyncProtocol#sendFileContentViaXmodem(byte[], int)} and {@link
+ * SyncProtocol#sendFileContentViaXmodem(byte[], int, boolean)} and {@link
  * SyncProtocol#receiveFileContentViaXmodem(int)}.
  *
  * <p>These methods wrap a real {@link com.filesync.serial.XModemTransfer} and use long handshake
@@ -113,7 +113,8 @@ class SyncProtocolXmodemContentTest {
         // announced size (70000) deliberately differs from the buffer length (8) so the frame
         // proves the size parameter - not the actual payload length - is what gets announced.
         assertThrows(
-                IOException.class, () -> protocol.sendFileContentViaXmodem(new byte[8], 70000));
+                IOException.class,
+                () -> protocol.sendFileContentViaXmodem(new byte[8], 70000, true));
 
         // The error must propagate (from the simulated read failure during handshake), and the
         // announcement command must have been written before the failure.
@@ -123,12 +124,11 @@ class SyncProtocolXmodemContentTest {
         assertTrue(
                 serial.getWrittenLines().stream().anyMatch(l -> l.contains("FILE_CONTENT_XFER")),
                 "sendFileContentViaXmodem should announce the transfer before sending");
-        // FileSyncManager.fetchRemoteFileContent parses the size from parameter index 0, so the
-        // announcement must carry it as the sole first parameter. A frame like
-        // "[[SYNC:FILE_CONTENT_XFER:<path>:70000]]" would break the requester.
+        // FileSyncManager.fetchRemoteFileContent parses the size from parameter index 0 and the
+        // compression flag from index 1, so the announcement must carry them in that order.
         assertTrue(
-                serial.getWrittenLines().contains("[[SYNC:FILE_CONTENT_XFER:70000]]"),
-                "Announcement must carry the file size as the sole first parameter (index 0)");
+                serial.getWrittenLines().contains("[[SYNC:FILE_CONTENT_XFER:70000:true]]"),
+                "Announcement must carry the payload size (index 0) and compression flag (index 1)");
     }
 
     @Test

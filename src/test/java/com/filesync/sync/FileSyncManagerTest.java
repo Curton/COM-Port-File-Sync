@@ -44,14 +44,17 @@ import org.junit.jupiter.api.io.TempDir;
  *       unplugged COM adapter, read failure) must tear down immediately without scheduling an
  *       automatic reconnect, so the UI returns straight to the initial disconnected state.
  *   <li>Manual disconnect sends a notification and tears down without reconnecting.
- *   <li>Incoming {@code CMD_FILE_CONTENT_REQ} for a small file is answered with base64 content.
- *   <li>Incoming {@code CMD_FILE_CONTENT_REQ} for a large file (&gt; 64 KB) is answered with a
- *       {@code FILE_CONTENT_XFER} announcement carrying the exact size as its sole parameter.
+ *   <li>Incoming {@code CMD_FILE_CONTENT_REQ} for a small file is answered with base64 content;
+ *       compressible content travels GZIP-compressed with the compression flag set.
+ *   <li>Incoming {@code CMD_FILE_CONTENT_REQ} for a large incompressible file (&gt; 64 KB after
+ *       compression) is answered with a {@code FILE_CONTENT_XFER} announcement carrying the exact
+ *       payload size (index 0) and the compression flag (index 1).
  *   <li>Outgoing {@code fetchRemoteFileContent} decodes a base64 content response (small-file
- *       path).
- *   <li>Outgoing {@code fetchRemoteFileContent} parses the size from parameter index 0 of a {@code
- *       FILE_CONTENT_XFER} announcement and receives the content via XMODEM — regression test for
- *       the parameter-index off-by-one that broke large-file conflict resolution.
+ *       path), decompressing it when the compression flag is set.
+ *   <li>Outgoing {@code fetchRemoteFileContent} parses the size from parameter index 0 and the
+ *       compression flag from index 1 of a {@code FILE_CONTENT_XFER} announcement and receives the
+ *       content via XMODEM — regression test for the parameter-index off-by-one that broke
+ *       large-file conflict resolution.
  *   <li>Outgoing {@code cancelRemoteFetch} tells a streaming peer to stop and refreshes the sync
  *       controls, and stays silent when nothing is streaming.
  * </ul>
@@ -215,9 +218,126 @@ class FileSyncManagerTest {
                             .filter(line -> line.contains("FILE_CONTENT_DATA"))
                             .findFirst()
                             .orElseThrow();
+            // Five bytes ("hello") do not shrink under GZIP, so the response stays raw and the
+            // compression flag at the end of the frame is false.
+            assertEquals(
+                    "[[SYNC:FILE_CONTENT_DATA:"
+                            + encodedPath
+                            + ":"
+                            + expectedContentB64
+                            + ":false]]",
+                    dataLine,
+                    "Response should carry the base64-encoded raw content with compressed=false");
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    @Test
+    void incomingFileContentRequest_compressibleFile_respondsWithCompressedInlineContent()
+            throws Exception {
+        File folder = tempDir.resolve("content-compressed").toFile();
+        folder.mkdirs();
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < 600; i++) {
+            text.append("line ").append(i).append(" of a compressible preview document\n");
+        }
+        byte[] original = text.toString().getBytes(StandardCharsets.UTF_8);
+        File doc = new File(folder, "notes.txt");
+        Files.write(doc.toPath(), original);
+
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        try {
+            fsm.startListening("TEST");
+
+            String encodedPath = SyncProtocol.encodePathForProtocol("notes.txt");
+            serial.feedLine("[[SYNC:FILE_CONTENT_REQ:" + encodedPath + "]]");
+
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(line -> line.contains("FILE_CONTENT_DATA")),
+                    Duration.ofSeconds(5));
+
+            String dataLine =
+                    serial.getWrittenLines().stream()
+                            .filter(line -> line.contains("FILE_CONTENT_DATA"))
+                            .findFirst()
+                            .orElseThrow();
+            String prefix = "[[SYNC:FILE_CONTENT_DATA:" + encodedPath + ":";
+            assertTrue(dataLine.startsWith(prefix), "Unexpected frame layout: " + dataLine);
             assertTrue(
-                    dataLine.contains(expectedContentB64),
-                    "Response should carry the base64-encoded file content");
+                    dataLine.endsWith(":true]]"),
+                    "A compressible response must be flagged compressed: " + dataLine);
+            String base64 =
+                    dataLine.substring(prefix.length(), dataLine.length() - ":true]]".length());
+            assertTrue(
+                    base64.length() < original.length,
+                    "The compressed base64 payload should be smaller than the raw file");
+            assertArrayEquals(
+                    original,
+                    CompressionUtil.decompress(Base64.getDecoder().decode(base64)),
+                    "Decompressing the response must recover the file content");
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    @Test
+    void incomingFileContentRequest_largeCompressibleFile_compressesBelowXmodemThreshold()
+            throws Exception {
+        File folder = tempDir.resolve("content-large-compressed").toFile();
+        folder.mkdirs();
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < 5000; i++) {
+            text.append("2026-12-18 12:00:00 INFO repeated log line ").append(i).append('\n');
+        }
+        byte[] original = text.toString().getBytes(StandardCharsets.UTF_8);
+        assertTrue(
+                original.length > 64 * 1024,
+                "Test precondition: the raw file is larger than the XMODEM threshold");
+        File log = new File(folder, "app.log");
+        Files.write(log.toPath(), original);
+
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        try {
+            fsm.startListening("TEST");
+
+            String encodedPath = SyncProtocol.encodePathForProtocol("app.log");
+            serial.feedLine("[[SYNC:FILE_CONTENT_REQ:" + encodedPath + "]]");
+
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(line -> line.contains("FILE_CONTENT_DATA")),
+                    Duration.ofSeconds(5));
+
+            // Compressed well below the threshold, so the response fits in one inline frame
+            // instead of an XMODEM session.
+            assertFalse(
+                    serial.getWrittenLines().stream()
+                            .anyMatch(line -> line.contains("FILE_CONTENT_XFER")),
+                    "A compressible file whose compressed size fits the threshold must go inline");
+            String dataLine =
+                    serial.getWrittenLines().stream()
+                            .filter(line -> line.contains("FILE_CONTENT_DATA"))
+                            .findFirst()
+                            .orElseThrow();
+            String prefix = "[[SYNC:FILE_CONTENT_DATA:" + encodedPath + ":";
+            assertTrue(dataLine.startsWith(prefix), "Unexpected frame layout: " + dataLine);
+            assertTrue(
+                    dataLine.endsWith(":true]]"),
+                    "A compressible response must be flagged compressed: " + dataLine);
+            String base64 =
+                    dataLine.substring(prefix.length(), dataLine.length() - ":true]]".length());
+            assertArrayEquals(
+                    original,
+                    CompressionUtil.decompress(Base64.getDecoder().decode(base64)),
+                    "Decompressing the response must recover the file content");
         } finally {
             stopQuietly(fsm);
         }
@@ -257,7 +377,7 @@ class FileSyncManagerTest {
                                                 + encodedPath
                                                 + ":"
                                                 + encodedContent
-                                                + "]]");
+                                                + ":false]]");
                             },
                             "fsm-test-feeder");
             feeder.start();
@@ -270,6 +390,59 @@ class FileSyncManagerTest {
             assertTrue(
                     java.util.Arrays.equals(result, expected),
                     "Decoded remote content should match the scripted response");
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    @Test
+    void fetchRemoteFileContent_compressedInlineResponse_decompresses() throws Exception {
+        File folder = tempDir.resolve("root-compressed-inline").toFile();
+        folder.mkdirs();
+
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        try {
+            startConnectedAsSender(fsm, serial);
+
+            byte[] expected =
+                    "compressible remote content for preview\n"
+                            .repeat(300)
+                            .getBytes(StandardCharsets.UTF_8);
+            byte[] compressed = CompressionUtil.compress(expected);
+            String encodedPath = SyncProtocol.encodePathForProtocol("remote.txt");
+            String encodedContent = Base64.getEncoder().encodeToString(compressed);
+
+            Thread feeder =
+                    new Thread(
+                            () -> {
+                                waitUntil(
+                                        () ->
+                                                serial.getWrittenLines().stream()
+                                                        .anyMatch(
+                                                                l ->
+                                                                        l.contains(
+                                                                                "FILE_CONTENT_REQ")),
+                                        Duration.ofSeconds(5));
+                                serial.feedLine(
+                                        "[[SYNC:FILE_CONTENT_DATA:"
+                                                + encodedPath
+                                                + ":"
+                                                + encodedContent
+                                                + ":true]]");
+                            },
+                            "fsm-test-feeder-compressed-inline");
+            feeder.start();
+
+            byte[] result = fsm.fetchRemoteFileContent("remote.txt");
+            feeder.join(5_000);
+
+            assertFalse(feeder.isAlive(), "Feeder thread should have completed");
+            assertArrayEquals(
+                    expected,
+                    result,
+                    "A response flagged compressed must be decompressed before it is returned");
         } finally {
             stopQuietly(fsm);
         }
@@ -337,7 +510,7 @@ class FileSyncManagerTest {
                             + encodedPathA
                             + ":"
                             + Base64.getEncoder().encodeToString(contentA)
-                            + "]]");
+                            + ":false]]");
             assertTrue(
                     aDone.await(5, TimeUnit.SECONDS), "the first fetch must finish once answered");
             waitUntil(
@@ -350,7 +523,7 @@ class FileSyncManagerTest {
                             + encodedPathB
                             + ":"
                             + Base64.getEncoder().encodeToString(contentB)
-                            + "]]");
+                            + ":false]]");
             assertTrue(
                     bDone.await(5, TimeUnit.SECONDS), "the second fetch must finish once answered");
 
@@ -366,8 +539,9 @@ class FileSyncManagerTest {
             throws Exception {
         File folder = tempDir.resolve("large-content").toFile();
         folder.mkdirs();
-        // Just above XMODEM_CONTENT_THRESHOLD (64 KB) so the responder picks the XMODEM path.
-        byte[] bigContent = new byte[64 * 1024 + 1];
+        // Just above XMODEM_CONTENT_THRESHOLD (64 KB) and incompressible, so the responder picks
+        // the XMODEM path and the wire payload stays at its raw length.
+        byte[] bigContent = incompressibleBytes(64 * 1024 + 1);
         File big = new File(folder, "big.bin");
         Files.write(big.toPath(), bigContent);
 
@@ -388,13 +562,13 @@ class FileSyncManagerTest {
                                     .anyMatch(line -> line.contains("FILE_CONTENT_XFER")),
                     Duration.ofSeconds(5));
 
-            // The requester (fetchRemoteFileContent) parses the size from parameter index 0, so
-            // the announcement must carry it as the sole first parameter.
+            // The requester (fetchRemoteFileContent) parses the size from parameter index 0 and the
+            // compression flag from index 1.
             assertTrue(
                     serial.getWrittenLines()
-                            .contains("[[SYNC:FILE_CONTENT_XFER:" + bigContent.length + "]]"),
-                    "Large-file response must announce FILE_CONTENT_XFER with the exact size as"
-                            + " the sole first parameter");
+                            .contains("[[SYNC:FILE_CONTENT_XFER:" + bigContent.length + ":false]]"),
+                    "Large incompressible response must announce FILE_CONTENT_XFER with the exact"
+                            + " payload size (index 0) and compressed=false (index 1)");
 
             // Let the responder unwind: ACK the announcement, then fail the byte-level XMODEM
             // handshake read so the listen loop is not stuck in send retries during teardown.
@@ -435,7 +609,8 @@ class FileSyncManagerTest {
             }
 
             // Mirror the responder's sendFileContentViaXmodem: the announcement carries the size
-            // as the sole first parameter (index 0), followed by the raw XMODEM byte stream.
+            // as parameter index 0 and the compression flag as index 1, followed by the XMODEM
+            // byte stream.
             Thread feeder =
                     new Thread(
                             () -> {
@@ -448,7 +623,7 @@ class FileSyncManagerTest {
                                                                                 "FILE_CONTENT_REQ")),
                                         Duration.ofSeconds(5));
                                 serial.feedLine(
-                                        "[[SYNC:FILE_CONTENT_XFER:" + expected.length + "]]");
+                                        "[[SYNC:FILE_CONTENT_XFER:" + expected.length + ":false]]");
                                 serial.feedBytes(ScriptedSerialPortManager.buildSohFrame(expected));
                             },
                             "fsm-test-feeder-xfer");
@@ -466,6 +641,57 @@ class FileSyncManagerTest {
                     events.stream().anyMatch(e -> e instanceof SyncEvent.SyncControlRefreshEvent),
                     "A SyncControlRefreshEvent must be posted after the XMODEM content transfer"
                             + " completes");
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    @Test
+    void fetchRemoteFileContent_compressedXmodemResponse_decompresses() throws Exception {
+        File folder = tempDir.resolve("root-xfer-compressed").toFile();
+        folder.mkdirs();
+
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        try {
+            startConnectedAsSender(fsm, serial);
+
+            StringBuilder text = new StringBuilder();
+            for (int i = 0; i < 1000; i++) {
+                text.append("row ").append(i).append(" value-").append(i * 37).append('\n');
+            }
+            byte[] expected = text.toString().getBytes(StandardCharsets.UTF_8);
+            byte[] compressed = CompressionUtil.compress(expected);
+
+            Thread feeder =
+                    new Thread(
+                            () -> {
+                                waitUntil(
+                                        () ->
+                                                serial.getWrittenLines().stream()
+                                                        .anyMatch(
+                                                                l ->
+                                                                        l.contains(
+                                                                                "FILE_CONTENT_REQ")),
+                                        Duration.ofSeconds(5));
+                                serial.feedLine(
+                                        "[[SYNC:FILE_CONTENT_XFER:"
+                                                + compressed.length
+                                                + ":true]]");
+                                serial.feedBytes(buildSohBlocks(compressed));
+                            },
+                            "fsm-test-feeder-xfer-compressed");
+            feeder.start();
+
+            byte[] result = fsm.fetchRemoteFileContent("big.txt");
+            feeder.join(5_000);
+
+            assertFalse(feeder.isAlive(), "Feeder thread should have completed");
+            assertArrayEquals(
+                    expected,
+                    result,
+                    "A payload flagged compressed must be decompressed after the XMODEM receive");
         } finally {
             stopQuietly(fsm);
         }
@@ -504,7 +730,7 @@ class FileSyncManagerTest {
                             serial.getWrittenLines().stream()
                                     .anyMatch(l -> l.contains("FILE_CONTENT_REQ")),
                     Duration.ofSeconds(5));
-            serial.feedLine("[[SYNC:FILE_CONTENT_XFER:4096]]");
+            serial.feedLine("[[SYNC:FILE_CONTENT_XFER:4096:false]]");
 
             // Wait for the XMODEM session itself to start: isTransferBusy is already true during
             // the preceding command exchange because senderBlockingProtocolExchange is active.
@@ -563,8 +789,9 @@ class FileSyncManagerTest {
             throws Exception {
         File folder = tempDir.resolve("large-content-refresh").toFile();
         folder.mkdirs();
-        // Just above XMODEM_CONTENT_THRESHOLD (64 KB) so the responder picks the XMODEM path.
-        byte[] bigContent = new byte[64 * 1024 + 1];
+        // Just above XMODEM_CONTENT_THRESHOLD (64 KB) and incompressible, so the responder picks
+        // the XMODEM path.
+        byte[] bigContent = incompressibleBytes(64 * 1024 + 1);
         File big = new File(folder, "big.bin");
         Files.write(big.toPath(), bigContent);
 
@@ -598,9 +825,9 @@ class FileSyncManagerTest {
 
             assertTrue(
                     serial.getWrittenLines()
-                            .contains("[[SYNC:FILE_CONTENT_XFER:" + bigContent.length + "]]"),
-                    "Large-file response must announce FILE_CONTENT_XFER with the exact size as"
-                            + " the sole first parameter");
+                            .contains("[[SYNC:FILE_CONTENT_XFER:" + bigContent.length + ":false]]"),
+                    "Large incompressible response must announce FILE_CONTENT_XFER with the exact"
+                            + " payload size (index 0) and compressed=false (index 1)");
             assertFalse(
                     fsm.isTransferBusy(),
                     "isTransferBusy must be false after the XMODEM content transfer completes");
@@ -805,7 +1032,7 @@ class FileSyncManagerTest {
                                                                                 "FILE_CONTENT_REQ")),
                                         Duration.ofSeconds(5));
                                 serial.feedLine(
-                                        "[[SYNC:FILE_CONTENT_XFER:" + payload.length + "]]");
+                                        "[[SYNC:FILE_CONTENT_XFER:" + payload.length + ":false]]");
                                 serial.feedBytes(buildSohBlocks(payload));
                             },
                             "fsm-test-feeder-percent");
@@ -827,6 +1054,13 @@ class FileSyncManagerTest {
         } finally {
             stopQuietly(fsm);
         }
+    }
+
+    /** Pseudo-random (high-entropy) bytes that GZIP cannot shrink. */
+    private static byte[] incompressibleBytes(int size) {
+        byte[] data = new byte[size];
+        new java.util.Random(20261218L).nextBytes(data);
+        return data;
     }
 
     /** Split a payload into 128-byte SOH blocks with block numbers and CRC, ending with EOT. */
@@ -1681,10 +1915,10 @@ class FileSyncManagerTest {
     }
 
     /**
-     * Regression: while previewSync() is waiting on CMD_MANIFEST_DATA, senderBlockingProtocolExchange
-     * must gate both FileDropService and SharedTextService (including oversized shared text that
-     * would otherwise call waitForCommand(ACK) and steal commandLineOwner). Once preview settles,
-     * queued shared text must flush automatically.
+     * Regression: while previewSync() is waiting on CMD_MANIFEST_DATA,
+     * senderBlockingProtocolExchange must gate both FileDropService and SharedTextService
+     * (including oversized shared text that would otherwise call waitForCommand(ACK) and steal
+     * commandLineOwner). Once preview settles, queued shared text must flush automatically.
      */
     @Test
     void previewSync_blocksDropAndQueuesSharedText_withoutStealingCommandLine() throws Exception {
@@ -1772,8 +2006,7 @@ class FileSyncManagerTest {
                                     .anyMatch(l -> l.contains("SHARED_TEXT:")),
                     Duration.ofSeconds(5));
             assertFalse(
-                    fsm.isTransferBusy(),
-                    "isTransferBusy must be false after preview finishes");
+                    fsm.isTransferBusy(), "isTransferBusy must be false after preview finishes");
         } finally {
             stopQuietly(fsm);
         }
@@ -1824,8 +2057,7 @@ class FileSyncManagerTest {
             fsm.sendSharedText("after-preflight", false);
             assertTrue(
                     serial.getWrittenLines().stream()
-                            .noneMatch(
-                                    l -> l.contains("DROP_FILE") || l.contains("SHARED_TEXT")),
+                            .noneMatch(l -> l.contains("DROP_FILE") || l.contains("SHARED_TEXT")),
                     "Drop and shared text must stay off the wire during preflight: "
                             + serial.getWrittenLines());
 
@@ -1848,8 +2080,8 @@ class FileSyncManagerTest {
     }
 
     /**
-     * Regression: reverse mutual exclusion — while a drop transfer owns the wire, previewSync()
-     * and requestRemoteFolderContext() must not enter a protocol exchange.
+     * Regression: reverse mutual exclusion — while a drop transfer owns the wire, previewSync() and
+     * requestRemoteFolderContext() must not enter a protocol exchange.
      */
     @Test
     void activeDropTransfer_blocksPreviewAndPreflight() throws Exception {
@@ -1879,9 +2111,7 @@ class FileSyncManagerTest {
             dropThread.start();
 
             waitUntil(
-                    () ->
-                            serial.getWrittenLines().stream()
-                                    .anyMatch(l -> l.contains("DROP_FILE")),
+                    () -> serial.getWrittenLines().stream().anyMatch(l -> l.contains("DROP_FILE")),
                     Duration.ofSeconds(5));
             assertTrue(fsm.isTransferBusy());
 
@@ -1937,8 +2167,7 @@ class FileSyncManagerTest {
                                     .anyMatch(l -> l.contains("[[SYNC:ERROR:")),
                     Duration.ofSeconds(5));
             assertTrue(
-                    serial.getWrittenLines().stream()
-                            .noneMatch(l -> l.contains("[[SYNC:ACK]]")),
+                    serial.getWrittenLines().stream().noneMatch(l -> l.contains("[[SYNC:ACK]]")),
                     "BATCH_DATA with null syncFolder must not be acknowledged");
         } finally {
             stopQuietly(fsm);
