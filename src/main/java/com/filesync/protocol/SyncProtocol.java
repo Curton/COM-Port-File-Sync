@@ -2898,8 +2898,10 @@ public class SyncProtocol {
             // Fire-and-forget: nothing acknowledges this frame, so clear the slot right away. A
             // newer text that replaced the slot mid-send stays pending for the next flush point.
             interleavableTextSource.clearIfCurrent(pending);
-        } catch (RuntimeException e) {
-            // Contained on purpose: the receive session must survive a bad text flush.
+        } catch (IOException | RuntimeException e) {
+            // Contained on purpose: the receive session must survive a bad text flush. A write
+            // failure here is not fatal to the file session; a genuinely dead port surfaces on the
+            // session's own next read/write.
         }
     }
 

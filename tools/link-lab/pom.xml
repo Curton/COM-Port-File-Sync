@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?>
+﻿<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://p.apache.org/POM/4.0.0"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://p.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
@@ -23,7 +23,7 @@
             with ../pom.xml: the simulated peer must run the same build as the app under test
             (the project deliberately has no cross-version wire compatibility).
         -->
-        <app.version>1.6.89</app.version>
+        <app.version>1.6.90</app.version>
         <app.source.root>${project.basedir}/../../src/main/java</app.source.root>
         <!--
             The two-ended link simulations (com.filesync.lab.e2e) are heavyweight regressions.
