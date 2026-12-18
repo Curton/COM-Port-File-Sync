@@ -353,16 +353,6 @@ public class BatchTransferSession {
 
             try (java.io.FileOutputStream fos = new java.io.FileOutputStream(targetFile)) {
                 fos.write(data);
-                if (lastModified > 0) {
-                    targetFile.setLastModified(lastModified);
-                }
-                written++;
-                if (confirmationListener != null) {
-                    confirmationListener.onEntryConfirmed(relativePath, manifestMd5, data.length);
-                }
-                if (progressCallback != null) {
-                    progressCallback.onEntryProcessed(i, totalEntries, relativePath);
-                }
             } catch (IOException e) {
                 if (failureHandler == null) {
                     throw e;
@@ -373,6 +363,20 @@ public class BatchTransferSession {
                         lastModified,
                         e.getMessage(),
                         WriteFailureCause.IO_ERROR);
+                continue;
+            }
+
+            // Set the timestamp only after the stream is closed: on Windows closing the handle
+            // would overwrite it with the current time.
+            if (lastModified > 0) {
+                targetFile.setLastModified(lastModified);
+            }
+            written++;
+            if (confirmationListener != null) {
+                confirmationListener.onEntryConfirmed(relativePath, manifestMd5, data.length);
+            }
+            if (progressCallback != null) {
+                progressCallback.onEntryProcessed(i, totalEntries, relativePath);
             }
         }
 
