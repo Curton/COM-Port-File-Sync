@@ -327,6 +327,29 @@ class ConnectionServiceTest {
     }
 
     @Test
+    void waitForConnectionReturnsTrueWhenConnectedAndLostDuringPollSleep() throws Exception {
+        AtomicReference<Boolean> result = new AtomicReference<>();
+        Thread waiter =
+                new Thread(
+                        () -> result.set(service.waitForConnection(60_000L)), "wait-race-test");
+        waiter.start();
+        Thread.sleep(150); // let the waiter enter its 500 ms poll sleep
+        service.handleHeartbeat(); // peer connects, sync runs and completes
+        service.reportCommunicationFailure("peer hung up"); // peer disconnects
+        running.set(false);
+        waiter.join(5_000L);
+
+        assertFalse(waiter.isAlive());
+        assertEquals(Boolean.TRUE, result.get());
+    }
+
+    @Test
+    void waitForConnectionReturnsFalseWhenStoppedBeforeConnecting() {
+        running.set(false);
+        assertFalse(service.waitForConnection(100L));
+    }
+
+    @Test
     void waitForConnectionRetriesFailedHeartbeatQuietly() throws Exception {
         protocol.throwOnHeartbeat = true;
         long start = System.currentTimeMillis();

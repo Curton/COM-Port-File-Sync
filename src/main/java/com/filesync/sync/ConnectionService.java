@@ -25,6 +25,8 @@ public class ConnectionService {
     private final AtomicBoolean connectionAlive;
     private final AtomicLong lastHeartbeatReceived;
     private final AtomicLong lastHeartbeatSent;
+    /** Counts false-to-true liveness transitions, so a brief connection is never missed. */
+    private final AtomicLong connectionEstablishedCount = new AtomicLong();
     private final BooleanSupplier syncingSupplier;
     private final BooleanSupplier transferBusySupplier;
     private final Runnable onConnectionLost;
@@ -108,8 +110,18 @@ public class ConnectionService {
 
     public boolean waitForConnection(long timeoutMs) {
         long startTime = System.currentTimeMillis();
+        long establishedAtStart = connectionEstablishedCount.get();
         sendHeartbeatQuietly();
-        while (running.get() && !connectionAlive.get()) {
+        while (true) {
+            // A connection that came up and went down again while this thread was sleeping still
+            // counts as connected: the peer may have synced and hung up already.
+            if (connectionAlive.get()
+                    || connectionEstablishedCount.get() != establishedAtStart) {
+                return true;
+            }
+            if (!running.get()) {
+                return false;
+            }
             if (System.currentTimeMillis() - startTime > timeoutMs) {
                 return false;
             }
@@ -124,7 +136,6 @@ public class ConnectionService {
                 return false;
             }
         }
-        return connectionAlive.get();
     }
 
     public void handleHeartbeat() {
@@ -189,6 +200,7 @@ public class ConnectionService {
     private void markAliveIfNeeded(String reason) {
         lastHeartbeatReceived.set(System.currentTimeMillis());
         if (!connectionAlive.getAndSet(true)) {
+            connectionEstablishedCount.incrementAndGet();
             if (onReconnect != null) {
                 onReconnect.run();
             }
