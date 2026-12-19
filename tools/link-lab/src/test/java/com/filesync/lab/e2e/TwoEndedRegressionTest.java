@@ -817,6 +817,16 @@ class TwoEndedRegressionTest {
                         .exists(),
                 "the rejected reconstruction's staging file must be dropped");
 
+        // Wait until the sender has consumed the BASE_STALE notification and persisted the
+        // rejection memo: tearing the session down first would drop the memo and let the retry
+        // replay the same rejected delta.
+        await(
+                "the sender records the stale-base rejection",
+                () ->
+                        sender.logLines().stream()
+                                .anyMatch(l -> l.contains("Remote rejected stale base")),
+                AWAIT_MS);
+
         // The rejection is memoized, so after the link is back the retry avoids the rejected
         // state; the rejection also rolled the sender's base back, so the retry surfaces as a
         // conflict against the drifted copy. Whatever arbitration picks, the two sides must

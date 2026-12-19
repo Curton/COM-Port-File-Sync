@@ -404,6 +404,18 @@ class ProtocolCancelAndInterruptE2ETest {
                     "a cancelled drop must not leave a file in " + downloads);
         }
         assertCancelWasBenign(sender, receiver);
+        // The receiver's redundant control-plane CMD_CANCEL must be consumed by the sender's
+        // listener before the next preview starts; otherwise the preview's command wait reads it
+        // as a cancel of the new sync.
+        await(
+                "the sender consumes the cancel notification",
+                () ->
+                        sender.logLines().stream()
+                                .anyMatch(
+                                        l ->
+                                                l.contains("Remote cancelled transfer")
+                                                        || l.contains("Remote cancelled sync")),
+                AWAIT_MS);
 
         byte[] after = randomBytes(62, 8_000);
         writeFile(sender.workspace(), "after-drop-cancel.bin", after);

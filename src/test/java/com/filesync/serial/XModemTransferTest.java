@@ -175,9 +175,8 @@ class XModemTransferTest {
     @Test
     @Timeout(20)
     void sendDrainsInFlightHandshakeCharWithoutResendingBlock() throws IOException {
-        // A straggler 'C' still in flight when the handshake completes is already readable when
-        // the 50ms drain pause ends, so it must be cleared there: the first block is written
-        // exactly once.
+        // A straggler 'C' that lands during the 50ms drain pause must be cleared there: the
+        // first block is written exactly once.
         StagedTestSerialPortManager serialPort =
                 new StagedTestSerialPortManager(
                         new byte[] {XModemTransfer.C},
@@ -188,7 +187,7 @@ class XModemTransferTest {
                             XModemTransfer.ACK, // acknowledges the data block
                             XModemTransfer.ACK // acknowledges the EOT
                         },
-                        StagedTestSerialPortManager.Release.AFTER_HANDSHAKE_READ);
+                        StagedTestSerialPortManager.Release.AFTER_DRAIN_PAUSE);
         XModemTransfer transfer = new XModemTransfer(serialPort);
 
         assertTrue(transfer.send(new byte[10]), "an in-flight straggler 'C' must be drained");
@@ -301,7 +300,7 @@ class XModemTransferTest {
                             XModemTransfer.ACK // acknowledges the EOT
                         },
                         new byte[0],
-                        StagedTestSerialPortManager.Release.AFTER_HANDSHAKE_READ);
+                        StagedTestSerialPortManager.Release.AFTER_FIRST_WRITE);
         XModemTransfer transfer = new XModemTransfer(serialPort);
         List<String> notices = new CopyOnWriteArrayList<>();
         transfer.setProgressListener(
@@ -346,8 +345,8 @@ class XModemTransferTest {
                 countDataPackets(serialPort.getWrites()),
                 "the fast session's straggler must cost exactly one re-send");
 
-        // Session 3 — conservative again: the straggler is readable as soon as the handshake is,
-        // so it lands inside the 50ms pause and is drained there; the block is written once.
+        // Session 3 — conservative again: the pause is back, so the straggler that surfaces once
+        // it ends is drained there; the block is written once.
         int packetsAfterSession2 = countDataPackets(serialPort.getWrites());
         serialPort.restage(
                 new byte[] {XModemTransfer.C},
@@ -358,7 +357,7 @@ class XModemTransferTest {
                     XModemTransfer.ACK, // acknowledges the data block
                     XModemTransfer.ACK // acknowledges the EOT
                 },
-                StagedTestSerialPortManager.Release.AFTER_HANDSHAKE_READ);
+                StagedTestSerialPortManager.Release.AFTER_DRAIN_PAUSE);
         assertTrue(transfer.send(new byte[10]), "session 3 must complete");
         assertEquals(
                 packetsAfterSession2 + 1,
@@ -387,7 +386,7 @@ class XModemTransferTest {
                             XModemTransfer.ACK
                         },
                         new byte[0],
-                        StagedTestSerialPortManager.Release.AFTER_HANDSHAKE_READ);
+                        StagedTestSerialPortManager.Release.AFTER_FIRST_WRITE);
         XModemTransfer transfer = new XModemTransfer(serialPort);
 
         // Two clean sessions: the first is conservative, the second fast — either way the fast
@@ -402,7 +401,7 @@ class XModemTransferTest {
                     XModemTransfer.ACK
                 },
                 new byte[0],
-                StagedTestSerialPortManager.Release.AFTER_HANDSHAKE_READ);
+                StagedTestSerialPortManager.Release.AFTER_FIRST_WRITE);
         assertTrue(transfer.send(new byte[10]), "session 2 must complete");
 
         serialPort.simulateReconnect();
@@ -416,7 +415,7 @@ class XModemTransferTest {
                     XModemTransfer.ACK, // acknowledges the data block
                     XModemTransfer.ACK // acknowledges the EOT
                 },
-                StagedTestSerialPortManager.Release.AFTER_HANDSHAKE_READ);
+                StagedTestSerialPortManager.Release.AFTER_DRAIN_PAUSE);
         assertTrue(transfer.send(new byte[10]), "session 3 must complete");
         assertEquals(
                 packetsBeforeReconnect + 1,
@@ -1264,7 +1263,7 @@ class XModemTransferTest {
                 new StagedTestSerialPortManager(
                         new byte[0],
                         new byte[0],
-                        StagedTestSerialPortManager.Release.AFTER_HANDSHAKE_READ);
+                        StagedTestSerialPortManager.Release.AFTER_FIRST_WRITE);
         XModemTransfer transfer = new XModemTransfer(serialPort);
         serialPort.simulateReconnect(); // a teardown/reconnect moved the port to a new session
 
@@ -1318,7 +1317,7 @@ class XModemTransferTest {
                 new StagedTestSerialPortManager(
                         new byte[0],
                         new byte[0],
-                        StagedTestSerialPortManager.Release.AFTER_HANDSHAKE_READ);
+                        StagedTestSerialPortManager.Release.AFTER_FIRST_WRITE);
         XModemTransfer transfer = new XModemTransfer(serialPort);
         serialPort.simulateReconnect();
 
@@ -2771,30 +2770,34 @@ class XModemTransferTest {
     }
 
     /**
-     * Port manager that records writes and serves input in two stages: the leading bytes are
-     * visible immediately, the rest only after a delay, so a straggler handshake char can be
-     * scripted to land mid-drain (inside the drain pause) or after the drain window.
-     */
-    /**
      * Port manager that serves one byte run immediately and a second run only once the sender
-     * reaches a scripted point in the session: when the immediate run has been read (the straggler
-     * is already readable when the conservative 50ms drain pause ends), or when the sender writes
-     * its first packet (the straggler arrives after the drain window, at the block's ACK position).
-     * Releasing on these events instead of a wall-clock delay keeps the straggler tests
-     * deterministic on loaded CI runners, where a timer can slide across the 50ms pause and shift
-     * the scripted response bytes by one.
+     * reaches a scripted point in the session, so the straggler tests do not depend on wall-clock
+     * timing that slides across the 50ms drain pause on loaded CI runners:
+     *
+     * <ul>
+     *   <li>{@link Release#AFTER_DRAIN_PAUSE}: the second run becomes readable on the first {@code
+     *       available()} call at least 20ms after the handshake byte was read (or on the first
+     *       packet write, whichever comes first). With the conservative pause in place the sender
+     *       wakes from its 50ms sleep, sees the straggler and drains it; without the pause the
+     *       straggler only surfaces at the block's ACK position and costs a re-send.
+     *   <li>{@link Release#AFTER_FIRST_WRITE}: the second run is released when the sender writes
+     *       its first packet, so the straggler is read at the block's ACK position.
+     * </ul>
      */
     private static final class StagedTestSerialPortManager extends SerialPortManager {
         /** Point in the session at which the staged second byte run becomes readable. */
         enum Release {
-            AFTER_HANDSHAKE_READ,
+            AFTER_DRAIN_PAUSE,
             AFTER_FIRST_WRITE
         }
+
+        private static final long PAUSE_PROBE_NANOS = 20_000_000L;
 
         private ByteArrayInputStream immediate;
         private ByteArrayInputStream delayed;
         private Release release;
         private volatile boolean released;
+        private volatile long handshakeReadAtNanos;
         private final List<byte[]> writes = new CopyOnWriteArrayList<>();
 
         private StagedTestSerialPortManager(byte[] immediate, byte[] delayed, Release release) {
@@ -2807,6 +2810,7 @@ class XModemTransferTest {
             this.delayed = new ByteArrayInputStream(delayed);
             this.release = release;
             this.released = false;
+            this.handshakeReadAtNanos = 0L;
         }
 
         /** Bumps the port-session epoch like a real close/open pair, keeping the streams. */
@@ -2825,6 +2829,12 @@ class XModemTransferTest {
 
         @Override
         public int available() {
+            if (release == Release.AFTER_DRAIN_PAUSE
+                    && !released
+                    && handshakeReadAtNanos != 0L
+                    && System.nanoTime() - handshakeReadAtNanos >= PAUSE_PROBE_NANOS) {
+                released = true;
+            }
             int count = immediate.available();
             if (released) {
                 count += delayed.available();
@@ -2836,8 +2846,8 @@ class XModemTransferTest {
         public int read() {
             if (immediate.available() > 0) {
                 int b = immediate.read();
-                if (immediate.available() == 0 && release == Release.AFTER_HANDSHAKE_READ) {
-                    released = true;
+                if (immediate.available() == 0 && handshakeReadAtNanos == 0L) {
+                    handshakeReadAtNanos = System.nanoTime();
                 }
                 return b;
             }
@@ -2847,15 +2857,18 @@ class XModemTransferTest {
         @Override
         public void write(int b) {
             writes.add(new byte[] {(byte) b});
-            if (release == Release.AFTER_FIRST_WRITE) {
-                released = true;
-            }
+            releaseOnWrite();
         }
 
         @Override
         public void write(byte[] data) {
             writes.add(data.clone());
-            if (release == Release.AFTER_FIRST_WRITE) {
+            releaseOnWrite();
+        }
+
+        private void releaseOnWrite() {
+            if (release == Release.AFTER_FIRST_WRITE
+                    || (release == Release.AFTER_DRAIN_PAUSE && handshakeReadAtNanos != 0L)) {
                 released = true;
             }
         }

@@ -790,8 +790,7 @@ class ReconnectRecoveryTest {
                         false);
 
         Thread worker =
-                new Thread(
-                        () -> coordinator.startSyncWithPlan(longSyncPlan), "sync-boundary-test");
+                new Thread(() -> coordinator.startSyncWithPlan(longSyncPlan), "sync-boundary-test");
         worker.start();
 
         waitUntil(protocol::isSendFileStarted, Duration.ofSeconds(2));
