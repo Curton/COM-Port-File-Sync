@@ -60,6 +60,10 @@ class ConflictResolutionE2ETest {
         link = new DuplexLink(trace, model);
         app = RemotePeer.attach(trace, model, new File(root, "app"), link.sideA(), false);
         peer = RemotePeer.attach(trace, model, new File(root, "peer"), link.sideB(), false);
+        // These resolution scenarios create independently modified copies without a shared base
+        // and expect hash-verified conflicts for binaries; fast mode arbitrates by timestamp.
+        app.manager().setFastMode(false);
+        peer.manager().setFastMode(false);
         await(
                 "connection alive and role negotiated on both sides",
                 () ->

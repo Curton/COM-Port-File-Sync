@@ -53,7 +53,12 @@ public final class RemotePeer implements AutoCloseable {
         this.model = model;
         this.workspace = workspace;
         this.port = port;
-        this.manager = new FileSyncManager(port, new SettingsManager(true));
+        SettingsManager settings = new SettingsManager(true);
+        this.manager = new FileSyncManager(port, settings);
+        // Mirror the production wiring (MainFrame loads SettingsManager.fastMode into the
+        // manager): FileSyncManager.fastMode defaults to false, so without this copy the whole
+        // e2e suite would run in the non-default full-hash mode.
+        this.manager.setFastMode(settings.isFastMode());
     }
 
     /**

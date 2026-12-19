@@ -57,6 +57,10 @@ class BoundaryDataAndPathE2ETest {
         link = new DuplexLink(trace, model);
         app = RemotePeer.attach(trace, model, new File(root, "app"), link.sideA(), false);
         peer = RemotePeer.attach(trace, model, new File(root, "peer"), link.sideB(), false);
+        // The special-path lifecycle edits a same-size binary right after the baseline sync and
+        // expects hash-verified delta detection; fast mode's modify window would skip it.
+        app.manager().setFastMode(false);
+        peer.manager().setFastMode(false);
         await(
                 "connection alive and role negotiated on both sides",
                 () ->

@@ -51,6 +51,11 @@ class DeltaEdgeCaseSyncTest {
         link = new DuplexLink(trace, model);
         app = RemotePeer.attach(trace, model, new File(root, "app"), link.sideA(), false);
         peer = RemotePeer.attach(trace, model, new File(root, "peer"), link.sideB(), false);
+        // These delta shapes depend on hash-verified binary change detection: a same-size
+        // re-edit right after the baseline sync falls inside fast mode's modify window, and
+        // fast-mode binary delta coverage lives in ModeCombinationE2ETest.
+        app.manager().setFastMode(false);
+        peer.manager().setFastMode(false);
         await(
                 "connection alive and role negotiated on both sides",
                 () ->

@@ -53,6 +53,10 @@ class InterruptedResumeE2ETest {
         link = new DuplexLink(trace, model);
         app = RemotePeer.attach(trace, model, new File(root, "app"), link.sideA(), false);
         peer = RemotePeer.attach(trace, model, new File(root, "peer"), link.sideB(), false);
+        // The append-resume fast path requires the receiver's manifest md5, which fast mode
+        // omits for binaries.
+        app.manager().setFastMode(false);
+        peer.manager().setFastMode(false);
         await(
                 "connection alive and role negotiated on both sides",
                 () ->

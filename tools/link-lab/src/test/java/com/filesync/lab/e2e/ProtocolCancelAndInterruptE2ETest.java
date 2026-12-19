@@ -57,6 +57,12 @@ class ProtocolCancelAndInterruptE2ETest {
         link = new DuplexLink(trace, model);
         app = RemotePeer.attach(trace, model, new File(root, "app"), link.sideA(), false);
         peer = RemotePeer.attach(trace, model, new File(root, "peer"), link.sideB(), false);
+        // The conflict fetch, delta and append cancellation scenarios rely on hash-verified
+        // binary change detection and md5-backed append candidates; fast mode's metadata quick
+        // check and timestamp arbitration are covered by FastModeSyncTest and
+        // ModeCombinationE2ETest.
+        app.manager().setFastMode(false);
+        peer.manager().setFastMode(false);
         await(
                 "connection alive and role negotiated on both sides",
                 () ->

@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.filesync.config.SettingsManager;
 import com.filesync.lab.Trace;
 import com.filesync.lab.link.WireModel;
 import com.filesync.lab.peer.RemotePeer;
@@ -30,10 +31,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 /**
- * Fast Mode - the production default - end to end. No other headless test turns it on: {@code
- * RemotePeer} builds its managers without copying {@code SettingsManager.fastMode}, and {@code
- * FileSyncManager.fastMode} defaults to false, so the whole suite runs in full-hash mode unless a
- * test opts in like this one.
+ * Fast Mode - the production default - end to end. {@code RemotePeer} mirrors the production wiring
+ * by copying {@code SettingsManager.fastMode} into each manager, so every link-lab e2e test runs in
+ * fast mode unless it explicitly opts out with {@code setFastMode(false)} for hash-verified binary
+ * detection.
  *
  * <p>What fast mode changes on the wire: manifests leave binary and unknown-extension files
  * unhashed (size + lastModified only) while text files are still hashed with line-ending
@@ -186,6 +187,58 @@ class FastModeSyncTest {
                 notesEdited,
                 Files.readAllBytes(new File(sender.workspace(), "notes.txt").toPath()),
                 "the sender's copy is untouched by the preview");
+    }
+
+    /**
+     * The production default path: neither peer calls {@code setFastMode(true)}. {@code RemotePeer}
+     * must copy {@code SettingsManager.fastMode} (default true) into its manager, and a default
+     * sync must apply the fast-mode quick check on the wire - a binary whose size and timestamp
+     * match the receiver's copy is skipped even when its bytes differ.
+     */
+    @Test
+    @Timeout(180)
+    void remotePeerMirrorsTheSettingsFastModeDefault() throws Exception {
+        RemotePeer sender = sender();
+        RemotePeer receiver = receiver();
+        assertTrue(
+                new SettingsManager(true).isFastMode(),
+                "fast mode must stay the production default");
+        assertTrue(
+                sender.manager().isFastMode(),
+                "RemotePeer must copy SettingsManager.fastMode into the manager");
+        assertTrue(
+                receiver.manager().isFastMode(),
+                "RemotePeer must copy SettingsManager.fastMode into the manager");
+
+        long sharedTimestamp = 1_700_000_000_000L;
+        byte[] senderBin = randomBytes(11, 4096);
+        byte[] receiverBin = randomBytes(12, 4096);
+        writeFile(sender.workspace(), "same-meta.bin", senderBin);
+        writeFile(receiver.workspace(), "same-meta.bin", receiverBin);
+        assertTrue(
+                new File(sender.workspace(), "same-meta.bin").setLastModified(sharedTimestamp),
+                "the sender binary's baseline timestamp must be set");
+        assertTrue(
+                new File(receiver.workspace(), "same-meta.bin").setLastModified(sharedTimestamp),
+                "the receiver binary's baseline timestamp must be set");
+        byte[] marker = "default fast mode marker\n".getBytes(StandardCharsets.UTF_8);
+        writeFile(sender.workspace(), "marker.txt", marker);
+
+        SyncPreviewPlan plan = sender.sync();
+        assertTrue(
+                plan.getConflicts().isEmpty(),
+                "a same-metadata binary must not conflict in the default fast mode: "
+                        + plan.getConflicts());
+        assertFalse(
+                pathsOf(plan.getFilesToTransfer()).contains("same-meta.bin"),
+                "the default fast mode must skip the same-size, same-timestamp binary: "
+                        + pathsOf(plan.getFilesToTransfer()));
+        awaitFileContent(receiver.workspace(), "marker.txt", marker);
+        awaitSyncIdle();
+        assertArrayEquals(
+                receiverBin,
+                Files.readAllBytes(new File(receiver.workspace(), "same-meta.bin").toPath()),
+                "the default fast mode must leave the receiver's same-metadata binary untouched");
     }
 
     // ------------------------------------------------------------------------------ helpers

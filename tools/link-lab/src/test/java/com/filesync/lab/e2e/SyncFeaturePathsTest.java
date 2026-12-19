@@ -168,6 +168,10 @@ class SyncFeaturePathsTest {
     void aReceiverPrefixConflictSendsOnlyTheMissingTail() throws Exception {
         RemotePeer sender = sender();
         RemotePeer receiver = receiver();
+        // The prefix exemption needs the receiver's manifest md5, which fast mode omits for
+        // binaries.
+        sender.manager().setFastMode(false);
+        receiver.manager().setFastMode(false);
         byte[] original = randomBytes(24_000);
         byte[] tail = randomBytes(3_000);
         writeFile(sender.workspace(), "archive.bin", original);

@@ -351,6 +351,7 @@ decides, and the tests follow whichever side won, so the election stays under te
 | `aWindowWhoseLastPacketEndsInDoubleBracketMustNotStall` | deterministic 10 Mbps stall: an XMODEM block ending in CRC `0x5B5B` (bytes `[[`) must not be held back by the frame tap |
 | `eightMegabytesCrossTheTenMegabitLink` | full app stack at 10 Mbps: one 8 MiB file, asserting no stall, no false disconnect and an intact copy |
 | `fastModeLeavesBinariesUnhashedAndArbitratesThemByTimestamp` | Fast Mode (`setFastMode(true)`): text files still hashed (line endings normalized), binaries left unhashed and arbitrated by timestamp |
+| `remotePeerMirrorsTheSettingsFastModeDefault` | Production default without explicit opt-in: `RemotePeer` copies `SettingsManager.fastMode` (default true) into the manager, and a default sync skips a binary whose size and timestamp match the receiver's copy |
 | `directionCanBeSwitchedMidSessionAndBackAgain` | mid-session direction switch on a live link, issued immediately after the opening sync: `DIRECTION_CHANGE` hands the sender role to the peer (late handshake echoes at an older role epoch are discarded), traffic flows both ways, link never drops |
 | `anInterruptedTransferAboveFourMiBKeepsItsPrefixAndSendsOnlyTheTailNextTime` | 5 MiB transfer unplugged mid-stage: verified `.filesync-part` prefix is salvaged, reconnect resumes append-only with the missing tail only |
 | `keepRemoteMergeAndSkipResolutionsTakeEffectAndOnlySkipSurvivesTheNextPreview` | conflict resolutions besides local-wins: `KEEP_REMOTE` adopts the receiver's bytes, `MERGE` writes and sends the merged text, `SKIP` moves nothing and resurfaces next preview |
@@ -405,6 +406,9 @@ receiver's folder).
 
 Operational notes for these tests:
 
+- `RemotePeer` mirrors the production wiring by copying `SettingsManager.fastMode` (default true)
+  into its `FileSyncManager`, so the suite runs in the production-default fast mode unless a test
+  explicitly calls `setFastMode(false)` (as the hash-verified delta and cancellation scenarios do).
 - Roles re-negotiate after every session rebuild, so which side is sender/receiver is read fresh
   each time (`sender()` / `receiver()`), and a payload assertion always checks the side that did
   *not* start with the file.
