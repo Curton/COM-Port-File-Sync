@@ -256,8 +256,7 @@ public final class WireChannel implements AutoCloseable {
             // side dumps show what each thread read, which is not the same sequence when two
             // threads share one stream.
             trace.log(
-                    Trace.Dir.WIRE,
-                    "WIRE " + kind + " " + dir.label() + " " + hex(src, srcOff, n));
+                    Trace.Dir.WIRE, "WIRE " + kind + " " + dir.label() + " " + hex(src, srcOff, n));
         }
         schedule.offer(src, srcOff, n, extraDelayNanos);
         stats.onOffered(n);

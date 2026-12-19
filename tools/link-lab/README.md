@@ -295,7 +295,15 @@ Useful when reading a trace or writing a scenario (all in `src/main/java`):
   (`ConnectionService.waitForConnection`).
 - Sender wins by higher `System.currentTimeMillis()*1000 + random.nextInt(1000)` priority, with a
   random `nextLong(Long.MAX_VALUE)` tie-breaker when priorities are equal
-  (`RoleNegotiationService.java:219-237`).
+  (`RoleNegotiationService.shouldBeSenderForNegotiation`).
+- Role state is versioned with a shared epoch: `ROLE_NEGOTIATE:<priority>:<tie-breaker>:<epoch>`
+  and `DIRECTION_CHANGE:<sender>:<epoch>`. A settled negotiation takes `max(local, remote) + 1`
+  on both ends, every locally originated change (direction toggle, forced CLI role) bumps the
+  local epoch, and a `DIRECTION_CHANGE` older than the local epoch is ignored (logged as
+  `Ignoring stale direction change`). That is what keeps the late handshake echo
+  (`replyWithCurrentRole`) from reverting a manual switch issued right after connect. A frame
+  without the epoch parameter (hand-injected `[[SYNC:DIRECTION_CHANGE:true]]`, as used by
+  `--roles peer-sender`) is unversioned and always accepted.
 - Every payload command is `ANNOUNCE -> ACK frame -> 'C' -> XMODEM`, except `DELTA_SIG_DATA`,
   where the roles reverse: the sync receiver announces the compressed signature payload and sends
   it over XMODEM, while the sync sender answers the ACK frame and sends the `'C'` handshake
@@ -337,15 +345,23 @@ decides, and the tests follow whichever side won, so the election stays under te
 | `aStaleReceiverBaseIsRejectedWithoutTouchingTheTarget` | receiver copy drifts after the signature exchange: `BASE_STALE`, target untouched, next sync converges by full transfer |
 | `aWindowWhoseLastPacketEndsInDoubleBracketMustNotStall` | deterministic 10 Mbps stall: an XMODEM block ending in CRC `0x5B5B` (bytes `[[`) must not be held back by the frame tap |
 | `eightMegabytesCrossTheTenMegabitLink` | full app stack at 10 Mbps: one 8 MiB file, asserting no stall, no false disconnect and an intact copy |
+| `fastModeLeavesBinariesUnhashedAndArbitratesThemByTimestamp` | Fast Mode (`setFastMode(true)`): text files still hashed (line endings normalized), binaries left unhashed and arbitrated by timestamp |
+| `directionCanBeSwitchedMidSessionAndBackAgain` | mid-session direction switch on a live link, issued immediately after the opening sync: `DIRECTION_CHANGE` hands the sender role to the peer (late handshake echoes at an older role epoch are discarded), traffic flows both ways, link never drops |
+| `anInterruptedTransferAboveFourMiBKeepsItsPrefixAndSendsOnlyTheTailNextTime` | 5 MiB transfer unplugged mid-stage: verified `.filesync-part` prefix is salvaged, reconnect resumes append-only with the missing tail only |
+| `keepRemoteMergeAndSkipResolutionsTakeEffectAndOnlySkipSurvivesTheNextPreview` | conflict resolutions besides local-wins: `KEEP_REMOTE` adopts the receiver's bytes, `MERGE` writes and sends the merged text, `SKIP` moves nothing and resurfaces next preview |
 
 `SyncFeaturePathsTest` adds the sync-feature paths the scenarios above do not reach: rename
 propagation (hash-paired `FILE_RENAME` move instead of transfer+delete), the append-only tail
 fast path and its prefix-shaped-conflict exemption, the `.gitignore` / `.filesyncignore` filters
 on both ends (including the strict-delete exemption), the conflict content fetch + text diff the
-UI's merge flow performs, and the pending-write queue a locked receiver file produces (retry and
-skip-all, then convergence on a later sync).
+UI's merge flow performs, the pending-write queue a locked receiver file produces (retry and
+skip-all, then convergence on a later sync), strict-mode ("Mirror Mode") empty-directory creation
+and removal on the receiver, a line-ending-only change (LF ↔ CRLF) not being treated as modified,
+and a multi-item drop packed into one archive with a repeated drop renamed to `name (1).ext`.
 
-The remaining e2e classes in the same package: `DeltaEdgeCaseSyncTest` (delta-encoder edge shapes,
+The remaining e2e classes in the same package: `FastModeSyncTest`, `DirectionSwitchE2ETest`,
+`InterruptedResumeE2ETest` and `ConflictResolutionE2ETest` (the last four rows of the table),
+`DeltaEdgeCaseSyncTest` (delta-encoder edge shapes,
 all-literal fallback, wrapped ring-window matches, large coalesced COPY runs), `MultiFileDeltaSyncTest`
 (30 paths requested in one `DELTA_SIG_REQ` exchange), `ProtocolPathsE2ETest` (rename rejection
 fallback, idle shared text and its XMODEM variant, content/log fetches crossing the XMODEM threshold,
@@ -373,7 +389,7 @@ only the wire-model unit tests). It runs:
 
 - in CI, from the GitHub Actions **"link-lab regression"** workflow (`.github/workflows/link-lab.yml`)
   — manual dispatch only, never on push or pull request;
-- locally on demand: `mvn -o test -Pe2e` in this directory (all unit and e2e tests, ~1 minute).
+- locally on demand: `mvn -o test -Pe2e` in this directory (all unit and e2e tests, ~3.5 minutes).
 
 ## 10. Development notes
 

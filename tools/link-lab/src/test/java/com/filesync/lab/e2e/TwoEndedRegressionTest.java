@@ -324,8 +324,7 @@ class TwoEndedRegressionTest {
         assertTrue(nested.mkdirs());
         byte[] payload = randomBytes(50_000);
         Files.write(new File(folder, "top.bin").toPath(), payload);
-        Files.write(
-                new File(nested, "deep.bin").toPath(), "deep".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(nested, "deep.bin").toPath(), "deep".getBytes(StandardCharsets.UTF_8));
 
         Thread dropper =
                 new Thread(() -> sender.manager().sendDropFiles(List.of(folder)), "e2e-dropper");

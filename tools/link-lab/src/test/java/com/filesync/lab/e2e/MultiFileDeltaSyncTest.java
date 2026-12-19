@@ -112,11 +112,16 @@ class MultiFileDeltaSyncTest {
         List<String> senderLog = new ArrayList<>(sender.logLines());
         assertTrue(
                 senderLog.stream()
-                        .anyMatch(l -> l.contains("Requesting block signatures for " + MODIFIED_COUNT)),
+                        .anyMatch(
+                                l ->
+                                        l.contains(
+                                                "Requesting block signatures for "
+                                                        + MODIFIED_COUNT)),
                 "the exchange must have been requested, log was: " + senderLog);
         assertTrue(
                 senderLog.stream()
-                        .anyMatch(l -> l.contains("Block signatures received for " + MODIFIED_COUNT)),
+                        .anyMatch(
+                                l -> l.contains("Block signatures received for " + MODIFIED_COUNT)),
                 "the signature exchange must complete, log was: " + senderLog);
     }
 
@@ -198,8 +203,7 @@ class MultiFileDeltaSyncTest {
     /** Prints every thread's stack so a wedged two-ended test shows where each side is parked. */
     private void dumpAllThreads(String reason) {
         System.out.println("=== THREAD DUMP: " + reason + " ===");
-        for (Map.Entry<Thread, StackTraceElement[]> e :
-                Thread.getAllStackTraces().entrySet()) {
+        for (Map.Entry<Thread, StackTraceElement[]> e : Thread.getAllStackTraces().entrySet()) {
             Thread t = e.getKey();
             if (t.getName().startsWith("JUnit") || t.getName().startsWith("Surefire")) {
                 continue;
@@ -224,7 +228,11 @@ class MultiFileDeltaSyncTest {
         try {
             Object port = fieldOf(side.manager(), "serialPort");
             System.out.println(
-                    label + " port class=" + port.getClass().getName() + " @" + System.identityHashCode(port));
+                    label
+                            + " port class="
+                            + port.getClass().getName()
+                            + " @"
+                            + System.identityHashCode(port));
             for (String ch : new String[] {"inbound", "outbound"}) {
                 Object channel = fieldOf(port, ch);
                 Object schedule = fieldOf(channel, "schedule");
