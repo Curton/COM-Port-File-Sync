@@ -25,16 +25,15 @@ import org.junit.jupiter.api.Timeout;
 /**
  * Direction can be switched at any time while the link is idle: the user flips the direction
  * button, the new role is applied locally and announced on the live session with DIRECTION_CHANGE,
- * and the peer adopts the complementary role. This is the path behind
- * {@code SyncController.toggleDirection()} ({@code setIsSender} + {@code notifyDirectionChange});
- * no other e2e test exercises it, because roles are otherwise only ever re-negotiated on a fresh
- * connection.
+ * and the peer adopts the complementary role. This is the path behind {@code
+ * SyncController.toggleDirection()} ({@code setIsSender} + {@code notifyDirectionChange}); no other
+ * e2e test exercises it, because roles are otherwise only ever re-negotiated on a fresh connection.
  *
- * <p>The first switch is issued immediately after the opening sync, while the handshake tail may
- * still be delivering the DIRECTION_CHANGE echo each settled end sends in reply to the peer's
- * ROLE_NEGOTIATE ({@code replyWithCurrentRole}). Roles are versioned with a shared role epoch, so
- * that echo carries the superseded epoch and must be discarded instead of reverting the switch;
- * the test therefore also asserts that the flipped roles hold for a grace window.
+ * <p>The first switch is issued immediately after the opening sync, with no settling delay: any
+ * role frame still in flight from the handshake or a re-request carries the superseded epoch. Roles
+ * are versioned with a shared role epoch, so an older DIRECTION_CHANGE must be discarded instead of
+ * reverting the switch; the test therefore also asserts that the flipped roles hold for a grace
+ * window.
  */
 class DirectionSwitchE2ETest {
 
@@ -115,7 +114,8 @@ class DirectionSwitchE2ETest {
                                 && firstSender.isRoleNegotiated()
                                 && firstReceiver.isRoleNegotiated();
         await("peer adopts the sender role after the switch", flipped, AWAIT_MS);
-        assertRolesHoldFor("the first switch must survive late handshake echoes", ROLE_HOLD_MS, flipped);
+        assertRolesHoldFor(
+                "the first switch must survive late handshake echoes", ROLE_HOLD_MS, flipped);
         assertTrue(
                 peerDirectionEvents.contains(Boolean.TRUE),
                 "the peer must post DIRECTION_CHANGED(true) when it takes over: "
@@ -181,8 +181,8 @@ class DirectionSwitchE2ETest {
 
     /**
      * Fails if {@code condition} ever stops holding during {@code ms}. Used after a switch so an
-     * announcement that was already on the wire at the time of the switch gets its chance to
-     * arrive (and be discarded on its older epoch) inside the test.
+     * announcement that was already on the wire at the time of the switch gets its chance to arrive
+     * (and be discarded on its older epoch) inside the test.
      */
     private static void assertRolesHoldFor(String what, long ms, BooleanSupplier condition) {
         long deadline = System.currentTimeMillis() + ms;

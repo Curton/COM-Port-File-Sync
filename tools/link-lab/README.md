@@ -298,12 +298,17 @@ Useful when reading a trace or writing a scenario (all in `src/main/java`):
   (`RoleNegotiationService.shouldBeSenderForNegotiation`).
 - Role state is versioned with a shared epoch: `ROLE_NEGOTIATE:<priority>:<tie-breaker>:<epoch>`
   and `DIRECTION_CHANGE:<sender>:<epoch>`. A settled negotiation takes `max(local, remote) + 1`
-  on both ends, every locally originated change (direction toggle, forced CLI role) bumps the
-  local epoch, and a `DIRECTION_CHANGE` older than the local epoch is ignored (logged as
-  `Ignoring stale direction change`). That is what keeps the late handshake echo
-  (`replyWithCurrentRole`) from reverting a manual switch issued right after connect. A frame
-  without the epoch parameter (hand-injected `[[SYNC:DIRECTION_CHANGE:true]]`, as used by
-  `--roles peer-sender`) is unversioned and always accepted.
+  on both ends. A healthy handshake is one request plus one settlement reply per side and no
+  `DIRECTION_CHANGE`: a settled end recognises the peer's own settlement reply by its epoch and
+  priority/tie-breaker identity and ignores it, and only answers with `DIRECTION_CHANGE`
+  (`replyWithCurrentRole`) when the peer genuinely re-requests (its request or our reply was lost,
+  or it reconnected with a fresh identity) - otherwise that echo would trail the handshake by a
+  listener poll and race the first transfer after connect. Every locally originated change
+  (direction toggle, forced CLI role) bumps the local epoch, and a `DIRECTION_CHANGE` older than
+  the local epoch is ignored (logged as `Ignoring stale direction change`), so a late echo can
+  never revert a manual switch issued right after connect. A frame without the epoch parameter
+  (hand-injected `[[SYNC:DIRECTION_CHANGE:true]]`, as used by `--roles peer-sender`) is
+  unversioned and always accepted.
 - Every payload command is `ANNOUNCE -> ACK frame -> 'C' -> XMODEM`, except `DELTA_SIG_DATA`,
   where the roles reverse: the sync receiver announces the compressed signature payload and sends
   it over XMODEM, while the sync sender answers the ACK frame and sends the `'C'` handshake

@@ -317,6 +317,155 @@ class RoleNegotiationServiceTest {
     }
 
     @Test
+    void crossingSettlementRepliesProduceNoDirectionChangeEcho() throws Exception {
+        setField("localPriority", 500L);
+        setField("localTieBreaker", 200L);
+
+        service.handleRoleNegotiate(400L, 100L, 0L); // peer request settles us: sender, epoch 1
+        assertTrue(service.isSender());
+        assertEquals(1L, service.getRoleEpoch());
+        protocol.roleNegotiateSent = false;
+        protocol.directionChangeSent = false;
+        eventBus.clearEvents();
+
+        // The peer settled from our request as well and its own ROLE_NEGOTIATE reply (same
+        // identity, same epoch) crosses ours in flight. Nothing is owed to a settled peer.
+        service.handleRoleNegotiate(400L, 100L, 1L);
+
+        assertFalse(
+                protocol.directionChangeSent,
+                "the peer's settlement reply must not be answered with a DIRECTION_CHANGE echo");
+        assertFalse(protocol.roleNegotiateSent, "no new negotiation frame either");
+        assertTrue(service.isSender());
+        assertEquals(1L, service.getRoleEpoch());
+        assertFalse(eventBus.hasDirectionEvent(true));
+    }
+
+    @Test
+    void duplicateRequestFromAPeerThatMissedOurReplyStillEchoesTheSettledRole() throws Exception {
+        setField("localPriority", 500L);
+        setField("localTieBreaker", 200L);
+        service.handleRoleNegotiate(400L, 100L, 0L); // settled sender at epoch 1
+        protocol.roleNegotiateSent = false;
+        protocol.directionChangeSent = false;
+
+        // The peer never saw our settlement reply and retries its request at its old epoch.
+        service.handleRoleNegotiate(400L, 100L, 0L);
+
+        assertTrue(protocol.directionChangeSent, "a stranded peer still gets the settled role");
+        assertTrue(protocol.lastDirectionChangeValue);
+        assertEquals(1L, protocol.lastDirectionChangeEpoch);
+        assertFalse(protocol.roleNegotiateSent);
+    }
+
+    @Test
+    void reconnectedPeerWithAFreshIdentityStillGetsTheSettledRoleEcho() throws Exception {
+        setField("localPriority", 500L);
+        setField("localTieBreaker", 200L);
+        service.handleRoleNegotiate(400L, 100L, 0L); // settled sender at epoch 1
+        protocol.directionChangeSent = false;
+
+        // The peer reconnected: resetForReconnect keeps the epoch but refreshes priority and
+        // tie-breaker, so its new request must not be mistaken for its old settlement reply.
+        service.handleRoleNegotiate(4001L, 777L, 1L);
+
+        assertTrue(protocol.directionChangeSent, "a reset peer must still be able to recover");
+        assertTrue(protocol.lastDirectionChangeValue);
+        assertEquals(1L, protocol.lastDirectionChangeEpoch);
+    }
+
+    @Test
+    void localRoleChangesForgetTheSettledPeerIdentity() throws Exception {
+        setField("localPriority", 500L);
+        setField("localTieBreaker", 200L);
+        service.handleRoleNegotiate(400L, 100L, 0L); // settled sender at epoch 1
+
+        // A manual switch bumps the epoch, so an identical old-identity request cannot match.
+        service.setSender(false);
+        protocol.directionChangeSent = false;
+        service.handleRoleNegotiate(400L, 100L, 1L);
+        assertTrue(protocol.directionChangeSent, "echo path stays available after a manual switch");
+
+        // Reset back and negotiate again, then adopt a remote announcement: the adopted role is
+        // not a settlement, so the identity from the old exchange must not suppress the echo.
+        service.resetForReconnect();
+        setField("localPriority", 500L); // resetForReconnect refreshes both; pin them again
+        setField("localTieBreaker", 200L);
+        service.handleRoleNegotiate(600L, 100L, 0L); // local 500/200 loses: receiver at epoch 3
+        assertFalse(service.isSender());
+        assertEquals(3L, service.getRoleEpoch());
+        service.handleDirectionChange(false, 6L); // peer says it is receiver: we become sender
+        assertTrue(service.isSender());
+        protocol.directionChangeSent = false;
+        service.handleRoleNegotiate(600L, 100L, 6L);
+        assertTrue(protocol.directionChangeSent, "identity is forgotten on direction adoption");
+        assertEquals(6L, protocol.lastDirectionChangeEpoch);
+    }
+
+    @Test
+    void twoEndsCrossingNegotiateFinishWithNoDirectionChangeTail() throws Exception {
+        StubProtocol protocolA = new StubProtocol();
+        StubProtocol protocolB = new StubProtocol();
+        RecordingEventBus busA = new RecordingEventBus();
+        RecordingEventBus busB = new RecordingEventBus();
+        AtomicBoolean senderA = new AtomicBoolean(true);
+        AtomicBoolean senderB = new AtomicBoolean(false);
+        AtomicBoolean negotiatedA = new AtomicBoolean(false);
+        AtomicBoolean negotiatedB = new AtomicBoolean(false);
+        RoleNegotiationService a =
+                new RoleNegotiationService(protocolA, busA, senderA, negotiatedA, () -> true);
+        RoleNegotiationService b =
+                new RoleNegotiationService(protocolB, busB, senderB, negotiatedB, () -> true);
+        setField(a, "localPriority", 500L);
+        setField(a, "localTieBreaker", 200L);
+        setField(b, "localPriority", 400L);
+        setField(b, "localTieBreaker", 100L);
+
+        // Round one: both sides send their epoch-0 request and receive the other's.
+        a.handleRoleNegotiate(400L, 100L, 0L);
+        b.handleRoleNegotiate(500L, 200L, 0L);
+        assertTrue(a.isRoleNegotiated() && b.isRoleNegotiated());
+        assertTrue(a.isSender());
+        assertFalse(b.isSender());
+        assertEquals(1L, a.getRoleEpoch());
+        assertEquals(a.getRoleEpoch(), b.getRoleEpoch());
+        assertEquals(1L, protocolA.sentRoleEpoch);
+        assertEquals(1L, protocolB.sentRoleEpoch);
+
+        // Round two: each settlement reply (carrying its sender's own identity) arrives at the
+        // other end. Neither side may add a DIRECTION_CHANGE leg to the handshake.
+        a.handleRoleNegotiate(
+                protocolB.getSentPriority(),
+                protocolB.getSentTieBreaker(),
+                protocolB.sentRoleEpoch);
+        b.handleRoleNegotiate(
+                protocolA.getSentPriority(),
+                protocolA.getSentTieBreaker(),
+                protocolA.sentRoleEpoch);
+
+        assertFalse(protocolA.directionChangeSent, "sender side must not echo");
+        assertFalse(protocolB.directionChangeSent, "receiver side must not echo");
+        assertTrue(a.isSender());
+        assertFalse(b.isSender());
+        assertEquals(1L, a.getRoleEpoch());
+        assertEquals(1L, b.getRoleEpoch());
+    }
+
+    @Test
+    void settlementReplyIsSentBeforeTheSideReportsNegotiated() {
+        AtomicBoolean negotiatedDuringSend = new AtomicBoolean(true);
+        protocol.onSendRoleNegotiate = () -> negotiatedDuringSend.set(roleNegotiated.get());
+
+        service.handleRoleNegotiate(1000L);
+
+        assertFalse(
+                negotiatedDuringSend.get(),
+                "the reply frame must be on the wire before isRoleNegotiated flips to true");
+        assertTrue(service.isRoleNegotiated());
+        assertTrue(protocol.roleNegotiateSent);
+    }
+
+    @Test
     void staleDirectionChangeEchoDoesNotRevertAManualSwitch() throws IOException {
         // Fresh session: negotiation settles this side as sender at epoch 1. The peer echoes the
         // settled role back as a reply to the ROLE_NEGOTIATE that was still in flight.
@@ -519,9 +668,14 @@ class RoleNegotiationServiceTest {
     }
 
     private void setField(String name, long value) throws Exception {
+        setField(service, name, value);
+    }
+
+    private static void setField(RoleNegotiationService target, String name, long value)
+            throws Exception {
         java.lang.reflect.Field f = RoleNegotiationService.class.getDeclaredField(name);
         f.setAccessible(true);
-        ((java.util.concurrent.atomic.AtomicLong) f.get(service)).set(value);
+        ((java.util.concurrent.atomic.AtomicLong) f.get(target)).set(value);
     }
 
     private static class StubProtocol extends SyncProtocol {
@@ -531,6 +685,7 @@ class RoleNegotiationServiceTest {
         long lastDirectionChangeEpoch = Long.MIN_VALUE;
         long sentRoleEpoch = Long.MIN_VALUE;
         boolean shouldThrowIOException = false;
+        Runnable onSendRoleNegotiate;
         private long sentPriority;
         private long sentTieBreaker;
 
@@ -541,6 +696,9 @@ class RoleNegotiationServiceTest {
         @Override
         public void sendRoleNegotiate(long priority, long tieBreaker, long roleEpoch)
                 throws IOException {
+            if (onSendRoleNegotiate != null) {
+                onSendRoleNegotiate.run();
+            }
             if (shouldThrowIOException) {
                 throw new IOException("Simulated IO error");
             }

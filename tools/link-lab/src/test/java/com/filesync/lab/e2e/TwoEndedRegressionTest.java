@@ -65,6 +65,7 @@ class TwoEndedRegressionTest {
 
     private final List<SyncEventType> appEvents = new CopyOnWriteArrayList<>();
     private final List<SyncEventType> peerEvents = new CopyOnWriteArrayList<>();
+    private final List<String> traceLines = new CopyOnWriteArrayList<>();
     private final AtomicInteger senderProgressEvents = new AtomicInteger();
     private WireModel model;
     private DuplexLink link;
@@ -79,7 +80,7 @@ class TwoEndedRegressionTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        trace = new Trace(true, (File) null);
+        trace = new Trace(true, (File) null, traceLines::add);
         root = Files.createTempDirectory("link-lab-e2e").toFile();
         model = new WireModel().baud(BAUD).latencyMillis(1).jitterMillis(1);
         link = new DuplexLink(trace, model);
@@ -167,6 +168,27 @@ class TwoEndedRegressionTest {
         } finally {
             Files.deleteIfExists(saved.toPath());
         }
+    }
+
+    @Test
+    @Timeout(180)
+    void handshakeSettlesWithoutADirectionChangeEchoTail() throws Exception {
+        // Both sides settle from the same pair of ROLE_NEGOTIATE requests, so neither owes the
+        // other a DIRECTION_CHANGE reply. That echo used to trail the settlement by one listener
+        // poll (~100 ms), landing right when the first drop after connect started: the receiver's
+        // input-buffer flush cut the arriving frame in half and the tail bytes aborted the XMODEM
+        // transfer as rejected headers (the dropFileIsReceivedAndSaved flake). Give a stray tail
+        // ample time to show up in the trace.
+        sleep(400);
+        List<String> echoes = new ArrayList<>();
+        for (String line : traceLines) {
+            if (line.contains("[[SYNC:DIRECTION_CHANGE")) {
+                echoes.add(line);
+            }
+        }
+        assertTrue(
+                echoes.isEmpty(),
+                "healthy handshake must not emit a DIRECTION_CHANGE tail: " + echoes);
     }
 
     @Test
