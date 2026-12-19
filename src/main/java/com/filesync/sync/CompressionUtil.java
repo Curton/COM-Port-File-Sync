@@ -422,7 +422,11 @@ public class CompressionUtil {
         return new CompressedData(data, false);
     }
 
-    /** Decompress data if it was compressed */
+    /**
+     * Decompress {@code data} back to plain bytes when {@code wasCompressed} is true and the data
+     * carries the GZIP magic. Otherwise — including a true flag whose payload is not GZIP — returns
+     * {@code data} unchanged.
+     */
     public static byte[] decompressIfNeeded(byte[] data, boolean wasCompressed) throws IOException {
         if (wasCompressed && isCompressed(data)) {
             return decompress(data);

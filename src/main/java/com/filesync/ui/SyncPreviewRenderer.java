@@ -1198,7 +1198,7 @@ public class SyncPreviewRenderer {
     }
 
     /**
-     * Refresh the type label column in the table model for rows that have conflict info. Call thiss
+     * Refresh the type label column in the table model for rows that have conflict info. Call this
      * after conflict resolution to update the display.
      *
      * @param model the table model to update
@@ -1765,16 +1765,6 @@ public class SyncPreviewRenderer {
                 selectedRenames);
     }
 
-    /**
-     * Resolve conflicts for selected files in the sync plan. Shows a single unified dialog with
-     * Next/Previous navigation and progress (e.g. 2/5). User can cancel to abort the entire
-     * resolution.
-     *
-     * @param plan the sync plan with conflicts
-     * @param previewModel the table model to refresh after resolution
-     * @param rows the rows list matching the model
-     * @return true if all conflicts were resolved (user did not cancel), false if user cancelled
-     */
     /**
      * Resolve conflicts for selected files in one unified window: opens ConflictResolutionDialog
      * with Next/Previous navigation and a progress indicator.

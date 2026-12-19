@@ -28,7 +28,7 @@ import java.util.List;
  */
 public final class FileSignatures {
 
-    /** Magic header for the multi-file container, not used here but kept for symmetry. */
+    /** Relative path of the file these signatures describe. */
     private final String path;
 
     private final int blockSize;
@@ -69,7 +69,10 @@ public final class FileSignatures {
         return signatures;
     }
 
-    /** Serialize to a self-delimiting byte array. */
+    /**
+     * Serialize to a byte array in the layout documented on the class. The result is not
+     * self-delimiting; the enclosing {@link SignatureSet} entry length frames it.
+     */
     public byte[] toBytes() throws IOException {
         byte[] pathBytes = path.getBytes(StandardCharsets.UTF_8);
         if (pathBytes.length > 0xFFFF) {

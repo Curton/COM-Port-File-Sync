@@ -81,7 +81,7 @@ cleaned.
 ## 2. Modes
 
 ```
-java -jar target/link-lab-1.0.0.jar ports [--...]
+java -jar target/link-lab-1.0.0.jar ports
 java -jar target/link-lab-1.0.0.jar selftest  [wire options]
 java -jar target/link-lab-1.0.0.jar peer     --port COM11 [options]
 java -jar target/link-lab-1.0.0.jar bridge   --ports COM11,COM14 [wire options]
@@ -94,11 +94,13 @@ Lists the serial ports jSerialComm can see — how you confirm your pair is visi
 
 ### `selftest`
 
-Pushes 100 kB through the emulator and reports the achieved rate against the model. No hardware:
+Pushes a payload sized for roughly two seconds of wire time (clamped to 10,000-200,000 bytes, so a
+9600 baud run sends 19,200 bytes) through the emulator and reports the delivered bytes against the
+payload and the model rate. No hardware:
 
 ```bat
 run.bat selftest --baud 9600
-# [WIRE] selftest: 100000 bytes in 104 ms -> 960 B/s (model: 960 B/s, PASS)
+# [WIRE] selftest: 19200/19200 bytes delivered in 2001 ms -> 960 B/s (model: 960 B/s, loss 0.00%, PASS)
 ```
 
 ### `peer`
@@ -121,8 +123,10 @@ run.bat peer --port COM11 --workspace C:\lab\peerB --roles peer-sender --frames 
 | `--frames` | log every control frame to the trace | off |
 | `--trace FILE` | also write the trace to a file | stdout only |
 
-The peer redirects the application's disk caches (`manifest-*`, `sigcache-*`) into
-`<workspace>/.cache`, so runs are repeatable and never touch `~/.filesync`.
+The peer redirects the application's disk caches (`manifest-*`, `sigcache-*`) to
+`java.io.tmpdir/link-lab-cache-<hash>` (hashed from the workspace's absolute path) - outside the
+synced workspace, so a cache directory can never be synced to the other side - and runs never touch
+`~/.filesync`.
 
 ### `bridge`
 
@@ -173,9 +177,10 @@ tamper to-app delay FILE_DATA#1 500                  hold a transfer announcemen
 tamper to-app inject-after HEARTBEAT_ACK#1 '[[SYNC:DIRECTION_CHANGE:true]]'
 ```
 
-Role assignment is deterministic: `--roles peer-sender` injects a `DIRECTION_CHANGE` pair that
-settles both sides (the application has no random tie-breaking left), so a regression never depends
-on negotiation luck. `--roles auto` leaves the real negotiation in place.
+Role assignment is deterministic: `--roles peer-sender` injects `DIRECTION_CHANGE` after the first
+heartbeat in each direction (after the app's first `HEARTBEAT_ACK` toward the app, after the peer's
+first `HEARTBEAT` toward the peer), so both sides settle without relying on the random
+priority/tie-breaker negotiation. `--roles auto` leaves the real negotiation in place.
 
 Frames are detected across read boundaries: a real driver merges ready bytes into one read, so a
 frame split over two reads - or a frame followed in the same read by raw bytes (the XMODEM `'C'`
@@ -282,23 +287,27 @@ The app's README features map to concrete lab sessions:
 
 Useful when reading a trace or writing a scenario (all in `src/main/java`):
 
-- Frames are `[[SYNC:<CMD>[:<escaped-param>]*]]\n`; params escape `\`, `:`, `]]` (`SyncProtocol.java:206-317`).
-- Heartbeats answer each other immediately; the link is declared lost after 15 s of *any* silence
-  (`ConnectionService.java:16-19`, `FileSyncManager.java:1097-1103`).
+- Frames are `[[SYNC:<CMD>[:<escaped-param>]*]]\n`; params escape `\`, `:`, `]]` (`SyncProtocol.java:153-157,681-723`).
+- Heartbeats answer each other immediately; during idle periods the link is declared lost after
+  15 s without a received heartbeat. The timeout check is suppressed while a sync is running or a
+  transfer is busy (`ConnectionService.java:16-19,166-184`).
 - There is no greeting frame: the first byte on a fresh link is a heartbeat
   (`ConnectionService.waitForConnection`).
-- Sender wins by higher `System.currentTimeMillis()*1000 + rand(1000)` negotiation priority
-  (`RoleNegotiationService.java:225-237`).
-- Every payload command is `ANNOUNCE -> ACK frame -> 'C' -> XMODEM`, except `DELTA_SIG_DATA`
-  (the receiver ACKs and the sender sends `C`).
+- Sender wins by higher `System.currentTimeMillis()*1000 + random.nextInt(1000)` priority, with a
+  random `nextLong(Long.MAX_VALUE)` tie-breaker when priorities are equal
+  (`RoleNegotiationService.java:219-237`).
+- Every payload command is `ANNOUNCE -> ACK frame -> 'C' -> XMODEM`, except `DELTA_SIG_DATA`,
+  where the roles reverse: the sync receiver announces the compressed signature payload and sends
+  it over XMODEM, while the sync sender answers the ACK frame and sends the `'C'` handshake
+  (`SyncProtocol.java:806-841`).
 - XMODEM is CRC-only, blocks of 128/1024/4096, sender waits 10 s per block ACK, 10 retries
-  (`XModemTransfer.java:27-49`).
+  (`XModemTransfer.java:98-100`).
 - XMODEM tolerates flipped bits (per-block CRC + NAK re-send) but not silently dropped bytes: one
   dropped byte desynchronises the block stream and burns the 10-retry budget, so `--loss` models a
   fault the transfer layer cannot recover from. The end-to-end tests therefore flip bits with
   `--corrupt` and lose whole *frames* with a `tamper drop` rule instead.
-- Manifests are always GZIP'd JSON; the batch envelope is `BTH\0` v1; signatures are `SGS\0` v2;
-  deltas are `DLT\0` v1.
+- Manifests are always GZIP'd JSON; the batch envelope is `BTH\0` v2 (v2 adds a per-entry manifest
+  MD5); signatures are `SGS\0` v2; deltas are `DLT\0` v1.
 - Frame-level `ACK` is a text frame; XMODEM/interleave ACKs are the raw byte `0x06` — do not
   confuse them in a trace.
 
@@ -313,6 +322,7 @@ decides, and the tests follow whichever side won, so the election stays under te
 |---|---|
 | `fullSyncTransfersFilesAndDeletions` | sync preview + batch transfer + deletion propagation (strict mode) |
 | `dropFileIsReceivedAndSaved` | drop-file receive: registry folder resolution, sanitising, collision rename |
+| `droppedFolderArrivesUnpackedUnderDownloads` | folder drop: packed archive arrives and unpacks under Downloads (a lone folder keeps its name) |
 | `remoteFolderContextAndChangeNotification` | remote-folder exchange + folder-change notification |
 | `sharedTextIsInterleavedIntoALiveFileTransfer` | shared text queued mid-transfer, dispatched between XMODEM blocks |
 | `sharedTextFromTheDropSenderRidesTheTransferGapsFromTheStart` | text queued at drop start (pre-block window) rides the block gaps and lands mid-transfer |
@@ -320,6 +330,11 @@ decides, and the tests follow whichever side won, so the election stays under te
 | `linkCycleLosesAndRecoversTheSession` | unplug → loss detection → re-plug → re-negotiation → resumed sync |
 | `syncSurvivesALossyWire` | 40 kB payload carried through a wire that really flips bits, with retries |
 | `aDroppedControlFrameIsRecoveredByReconnectingAndRetrying` | dropped `ACK` (tamper rule) → wedged exchange → disconnect/reconnect/retry |
+| `reconnectAfterMidTransferDropLeavesNoStaleTransferState` | link dies mid-XMODEM: after reconnect both sides are transfer-idle, a full sync and the combined-log fetch both succeed |
+| `arbitrationTracksWhichSideActuallyChangedTheFile` | conflict arbitration matrix: which side diverged decides silent transfer vs. conflict, and the resolved session advances the base |
+| `aWriteFailureWithdrawsTheBaseAndTheFileIsRetransferred` | receiver write failure reported at session end withdraws the base; the file is sent again next sync |
+| `aMidFileEditSyncsThroughTheCompressedDeltaPath` | mid-file edit after a full sync rides signature exchange, delta encode and compressed `FILE_DELTA` end to end |
+| `aStaleReceiverBaseIsRejectedWithoutTouchingTheTarget` | receiver copy drifts after the signature exchange: `BASE_STALE`, target untouched, next sync converges by full transfer |
 | `aWindowWhoseLastPacketEndsInDoubleBracketMustNotStall` | deterministic 10 Mbps stall: an XMODEM block ending in CRC `0x5B5B` (bytes `[[`) must not be held back by the frame tap |
 | `eightMegabytesCrossTheTenMegabitLink` | full app stack at 10 Mbps: one 8 MiB file, asserting no stall, no false disconnect and an intact copy |
 
@@ -329,6 +344,13 @@ fast path and its prefix-shaped-conflict exemption, the `.gitignore` / `.filesyn
 on both ends (including the strict-delete exemption), the conflict content fetch + text diff the
 UI's merge flow performs, and the pending-write queue a locked receiver file produces (retry and
 skip-all, then convergence on a later sync).
+
+The remaining e2e classes in the same package: `DeltaEdgeCaseSyncTest` (delta-encoder edge shapes,
+all-literal fallback, wrapped ring-window matches, large coalesced COPY runs), `MultiFileDeltaSyncTest`
+(30 paths requested in one `DELTA_SIG_REQ` exchange), `ProtocolPathsE2ETest` (rename rejection
+fallback, idle shared text and its XMODEM variant, content/log fetches crossing the XMODEM threshold,
+mid-transfer cancel), `XmodemOverDuplexLinkTest` (bare `XModemTransfer` over the emulated link, no
+app layer) and `DrainStragglerCTest` (the adaptive `'C'`-straggler drain pause and its packet count).
 
 Operational notes for these tests:
 
@@ -360,6 +382,8 @@ only the wire-model unit tests). It runs:
 - Adding `-Pe2e` to the same command also runs the two-ended regression suite (§9): two
   real application instances over one emulated link, covering the sync, drop-file, folder,
   shared-text, link-cycle and noisy-wire paths end to end.
-- `spotless` is configured for this sub-project only; if you run `spotless:apply` scope it with
-  `-DspotlessFiles` — the build compiles the application sources in place and a bare `apply` would
-  touch them too.
+- `spotless` (google-java-format 1.28.0, AOSP style) is configured in the root pom and in this
+  sub-project. A bare `spotless:apply` here formats only this sub-project's own `src/main` and
+  `src/test`; the application sources under `../../src/main/java` are compiled in place but belong
+  to the root pom's spotless run, so format them from the repository root. Use `-DspotlessFiles`
+  on either run to limit it to specific files.

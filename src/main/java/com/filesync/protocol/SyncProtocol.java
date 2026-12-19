@@ -1750,11 +1750,12 @@ public class SyncProtocol {
     }
 
     /**
-     * Receive a batch transfer initiated by {@link #sendBatch(File, List, int,
+     * Receive a batch transfer initiated by {@link #sendBatch(List, int,
      * BatchTransferSession.BatchProgressCallback, File)}. A single entry whose write fails aborts
      * the whole batch (legacy behavior).
      *
      * @param expectedSize announced batch size in bytes
+     * @param totalEntries number of entries announced by the sender
      * @param batchProgressCallback called after each file is decoded and written; may be null
      * @param baseDir base directory to extract files under
      * @return number of files written
@@ -1769,12 +1770,12 @@ public class SyncProtocol {
     }
 
     /**
-     * Receive a batch transfer initiated by {@link #sendBatch(File, List, int,
-     * BatchTransferSession.BatchProgressCallback, File)}. Entries whose write fails (e.g. the
-     * target file is locked by another program) are reported through the failure handler and the
-     * remaining entries are still written.
+     * Variant of {@link #receiveBatch(int, int, BatchTransferSession.BatchProgressCallback, File)}
+     * in which entries whose write fails (e.g. the target file is locked by another program) are
+     * reported through the failure handler and the remaining entries are still written.
      *
      * @param expectedSize announced batch size in bytes
+     * @param totalEntries number of entries announced by the sender
      * @param batchProgressCallback called after each file is decoded and written; may be null
      * @param baseDir base directory to extract files under
      * @param failureHandler called when a single entry cannot be written; may be null
@@ -1792,13 +1793,18 @@ public class SyncProtocol {
     }
 
     /**
-     * Receive a batch transfer initiated by {@link #sendBatch(File, List, int,
-     * BatchTransferSession.BatchProgressCallback, File)}. Each entry announcing a manifest md5 is
-     * verified against its decoded content before being written; a mismatch is reported through
-     * {@code failureHandler} with cause {@link
+     * Variant of {@link #receiveBatch(int, int, BatchTransferSession.BatchProgressCallback, File,
+     * BatchTransferSession.WriteFailureHandler)} that also verifies hashed entries and reports
+     * confirmations. Each entry announcing a manifest md5 is verified against its decoded content
+     * before being written; a mismatch is reported through {@code failureHandler} with cause {@link
      * BatchTransferSession.WriteFailureCause#HASH_MISMATCH} and the entry is not written.
      * Successfully written entries are reported through {@code confirmationListener}.
      *
+     * @param expectedSize announced batch size in bytes
+     * @param totalEntries number of entries announced by the sender
+     * @param batchProgressCallback called after each file is decoded and written; may be null
+     * @param baseDir base directory to extract files under
+     * @param failureHandler called when a single entry cannot be written; may be null
      * @param confirmationListener notified after each verified, written entry; may be null
      * @return number of files written
      */
@@ -2780,12 +2786,12 @@ public class SyncProtocol {
         }
     }
 
-    /** Send role negotiation with priority and tie-breaker values */
+    /** Send role negotiation with the given priority and the default tie-breaker (0). */
     public void sendRoleNegotiate(long priority) throws IOException {
         sendRoleNegotiate(priority, 0L);
     }
 
-    /** Send role negotiation with priority and tie-breaker values */
+    /** Send role negotiation with priority and tie-breaker values. */
     public void sendRoleNegotiate(long priority, long tieBreaker) throws IOException {
         sendCommand(CMD_ROLE_NEGOTIATE, String.valueOf(priority), String.valueOf(tieBreaker));
     }

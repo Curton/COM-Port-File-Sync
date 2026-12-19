@@ -1166,11 +1166,6 @@ public class SyncCoordinator {
      */
     public void handleManifestRequest(Boolean senderRespectGitignore, Boolean senderFastMode)
             throws IOException {
-        // Note: The original code used getAndSet(true) to detect nested calls and avoid
-        // calling onSyncIdle for inner calls. This was redundant because the sync protocol
-        // is single-threaded and manifest requests are processed sequentially (one peer
-        // sends a manifest, the other receives it, then roles swap). The check is thus
-        // unnecessary and this simplification ensures onSyncIdle always runs after completion.
         // A manifest request opens the peer's session: its receive transfers (and failures)
         // follow it and end at SYNC_COMPLETE. Start the failure set clean so a session that was
         // aborted before that exchange cannot leak paths into this one's report.

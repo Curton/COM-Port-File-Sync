@@ -46,8 +46,9 @@ public final class SignatureCache extends AbstractJsonStore<SignatureCache.Cache
      * Serialized receiver-file identity plus the Base64 block-signature payload it describes. A
      * {@code rejected} entry (a BASE_STALE notification arrived for exactly this identity) carries
      * no payload when it was created by {@link #markRejected} rather than {@link #store}.
+     *
+     * <p>Package-private so it can name the {@link AbstractJsonStore} supertype's type argument.
      */
-    /** Package-private so it can name the {@link AbstractJsonStore} supertype's type argument. */
     static final class CacheEntry {
         long remoteSize;
         String remoteMd5;

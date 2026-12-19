@@ -14,7 +14,10 @@ public final class AppVersion {
 
     private AppVersion() {}
 
-    /** The application version, e.g. {@code "1.6.33"}, or {@link #UNKNOWN} when unavailable. */
+    /**
+     * The application version reported by the build, e.g. {@code "1.2.3"}, or {@link #UNKNOWN} when
+     * unavailable.
+     */
     public static String get() {
         try (InputStream is =
                 AppVersion.class.getClassLoader().getResourceAsStream("version.properties")) {

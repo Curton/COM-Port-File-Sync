@@ -121,7 +121,9 @@ public final class CliMain {
         out.println(
                 "                        Respect .gitignore rules; managed files gone locally are"
                         + " deleted on the receiver");
-        out.println("  --fast / --no-fast    Delta and append fast mode (default: on)");
+        out.println(
+                "  --fast / --no-fast    Fast mode: skip hashing binaries in the manifest"
+                        + " (default: on)");
         out.println("  --debug / --no-debug  Verbose progress output");
         out.println("  --wait <seconds>      Connect wait; 0 = wait forever (default: 60)");
         out.println(

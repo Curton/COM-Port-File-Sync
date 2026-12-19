@@ -12,10 +12,7 @@ import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JRadioButton;
 
-/**
- * Panel for resolving binary file conflicts. Extracted from BinaryConflictDialog for use in unified
- * ConflictResolutionDialog.
- */
+/** Panel for resolving binary file conflicts in the unified ConflictResolutionDialog. */
 public class BinaryConflictPanel extends JPanel implements ConflictChoicePanel {
 
     public enum Resolution {
@@ -29,11 +26,7 @@ public class BinaryConflictPanel extends JPanel implements ConflictChoicePanel {
     private final JRadioButton skipRadio;
     private final java.util.List<Runnable> selectionChangeListeners = new ArrayList<>();
 
-    /**
-     * Register a callback for a change of the selected resolution. The unified dialog uses it to
-     * re-evaluate the controls that depend on the current choice (e.g. "use this for all
-     * remaining").
-     */
+    /** {@inheritDoc} */
     @Override
     public void addSelectionChangeListener(Runnable listener) {
         selectionChangeListeners.add(listener);

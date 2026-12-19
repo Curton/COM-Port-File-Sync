@@ -738,7 +738,9 @@ public class XModemTransfer {
      * Receive data using XMODEM protocol.
      *
      * @param expectedDataLength expected compressed payload length in bytes, or -1 if unknown
-     * @return received bytes, with padding removed only when expectedDataLength is unknown
+     * @return received bytes; when expectedDataLength is known the result is trimmed to that length
+     *     (dropping final-block padding, or null if the data is shorter), otherwise trailing
+     *     padding is removed
      */
     public byte[] receive(int expectedDataLength) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();

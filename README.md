@@ -34,7 +34,7 @@ When both sides changed the same file since the last successful sync, the sync s
 - **Binary Conflicts** - Size, modified time, and the first 8 characters of the MD5 for both sides (or `N/A (fast mode)`), so the choice is informed
 - **Resolutions** - Text files offer **Keep Local**, **Keep Remote**, or **Merge**. Binary files offer **Local version**, **Remote version**, or **Skip (Do Not Transfer)**. Merge is text-only and Skip is binary-only; they are never offered together
 - **The Chosen Version Decides What Gets Written** - There is no separate apply-target control. Keeping the local version overwrites the receiver and leaves your own file alone; keeping the remote version overwrites your local file too; merging writes the merged text to both. A binary Skip leaves both sides untouched
-- **Use This For All Remaining** - Applies the current resolution to every conflict still queued, so a large queue does not have to be walked one card at a time. Disabled while Merge is selected, since a merge is built per file
+- **Use this for all remaining** - Applies the current resolution to every conflict still queued, so a large queue does not have to be walked one card at a time. Disabled while Merge is selected, since a merge is built per file
 - **Remote Versions Are Fetched Lazily** - A text conflict's remote version is downloaded only when its card is shown; a binary card needs no content to choose. One round trip at a time, so a long queue never stalls the start of the resolution
 - **Merge Can Be Unavailable** - If the local file is larger than 1 MiB or cannot be read, its content is never loaded, and the Merge option is disabled with an explanation. Only Keep Local and Keep Remote remain, so a merge can never silently discard the local version
 - **Whitespace-Only Differences Are Not Surfaced** - A text conflict whose differences are purely whitespace or blank lines is resolved automatically in favour of the sender's version without opening the dialog. Only conflicts with meaningful differences reach the queue
@@ -47,7 +47,7 @@ Review the plan before anything is written:
 - **Plain-Language Operations** - Each row says whether the file will be created, updated, appended to, deleted or needs a conflict decision, and new folders are highlighted
 - **Per-File Comparison** - A button on a text row opens a side-by-side comparison of the local and remote versions, with navigation between change regions. Binary rows show metadata only, and directory rows do not open a comparison. Text previews are limited to 512 KiB and 4,000 rendered lines; beyond that the preview is marked as truncated
 - **Sortable Columns** - Click a column header to sort. When sorted by the default Sync column, files selected for transfer are listed first. Rows never jump while you tick individual boxes; only bulk operations re-sort. Folders keep their contents grouped together when you sort by Path, but sorting by Size or Type interleaves them
-- **Search Bar** - Type an extension (`java`, `txt`) or any part of a file name to re-order the list: rows whose **extension** matches move to the top, then rows whose **file name** contains the text, then everything else. Matches are highlighted in yellow. The search is live and case-insensitive
+- **Search Bar** - Type an extension (`java`, `txt`) or any part of a file name to re-order the list: rows whose **extension** matches move to the top, then rows whose **file name** (or path) contains the text, then everything else. Matches are highlighted in yellow. The search is live and case-insensitive
 - **Select All / Deselect All** - Bulk-toggle the transfer set
 - **Select Changes (git)** - Selects exactly the files git reports as changed in the sync folder. Nothing is selected when the preview opens; this button is the only thing that consults git. If git cannot be run - missing executable, or the folder is not a repository - the reason is shown in the dialog and written to the log. A git run that succeeds but matches no preview row reports only a count
 
@@ -59,7 +59,7 @@ Review the plan before anything is written:
 ### User Experience
 - **Automatic Connect on Startup** - If exactly one COM port is available, or the port you used last time is still present, the application connects on its own. The Connect button then reads Disconnect, so do not click it just to follow a checklist
 - **Direction Toggle** - Switch between sender and receiver roles with a single click; blocked while a transfer is running
-- **Drag-and-Drop Sending** - Drop a single file directly onto the main window for immediate transfer when connected. The receiver saves it into its Downloads folder, sanitizing the name and adding ` (1)`, ` (2)` and so on to avoid overwriting an existing file. Dropping several files or a folder is rejected
+- **Drag-and-Drop Sending** - Drop files or folders directly onto the main window for immediate transfer when connected. A single file is saved into the receiver's Downloads folder, sanitizing the name and adding ` (1)`, ` (2)` and so on to avoid overwriting an existing file. Several items or a folder are packed into a zip archive, sent the same way and unpacked into a folder under Downloads
 - **Recent Folder Dropdown** - Remembers up to ten recently used folders for quick switching
 - **Progress Reporting** - Progress bar for transfers, plus progress while the file list is being prepared
 - **Locked Files Are Handled, Not Fatal** - A destination file held open by another program is queued with retry / skip / skip-all controls, and the rest of the sync continues. The reverse case differs: if a file on the *sender* cannot be read, the transfer of that file can fail and end the session rather than skipping quietly
@@ -101,13 +101,19 @@ Review the plan before anything is written:
 git clone https://github.com/Curton/COM-Port-File-Sync.git
 cd COM-Port-File-Sync
 
-# Build with Maven
+# Build with Maven (runs the tests)
 mvn package
+
+# Run tests only
+mvn test
+
+# Build without tests
+mvn package -DskipTests
 
 # The executable JAR will be in target/com-file-sync-x.x.x.jar
 ```
 
-On Windows, `build.bat` builds the project and `pack.bat` does the same. Neither deletes older JARs: `target/` keeps the full build history on purpose, so there is always something to roll back to.
+On Windows, `build.bat` builds the project and `pack.bat` does the same. Never run `mvn clean` in this project: neither script deletes older JARs, and `target/` intentionally keeps every previously built JAR as a build history, so there is always something to roll back to.
 
 ### Running the Application
 
@@ -151,12 +157,7 @@ Click the **Settings** button to configure COM port parameters:
 
 ### Working with the Sync Preview
 
-The preview is a dry run with respect to your files: no planned sync operation is performed until you confirm it. Building the manifest does write a cache file, and probing the filesystem's case sensitivity briefly creates and removes a probe file.
-
-- **Choose what to send** - Everything starts unchecked. Tick rows individually, use **Select All** / **Deselect All**, or press **Select Changes (git)** to pick up exactly what git reports as changed in the sync folder.
-- **Inspect before sending** - Click the preview button on a text row to compare the local and remote copies side by side. Binary rows show metadata, directories have no preview.
-- **Find a file fast** - Type in the search bar to re-rank the list by extension match, then by file-name match, with hits highlighted.
-- **Sort** - Click any column header. Sorting by Path keeps directories and their contents grouped; sorting by Size or Type does not.
+The preview is a dry run with respect to your files: no planned sync operation is performed until you confirm it. Building the manifest does write a cache file, and probing the filesystem's case sensitivity briefly creates and removes a probe file. The list follows the selection, comparison, search and sorting rules described under [Sync Preview](#sync-preview).
 
 ### Resolving Conflicts
 
@@ -166,18 +167,17 @@ When both sides changed the same file since the last successful sync, a **Resolv
 2. Text files open with local and remote panes showing one change region at a time, Previous/Next Change navigation, and an editable merged version. Binary files show size, modified time and an MD5 prefix for both sides.
 3. Choose a resolution: **Keep Local / Keep Remote / Merge** for text, **Local version / Remote version / Skip** for binary. Merge is disabled when the local file could not be read.
 4. Use **Previous** / **Next** to walk the queue; the last page's button becomes **Done**. **Cancel** aborts the entire resolution and restores the sync controls.
-5. **Use this for all remaining** applies the current resolution to every conflict still in the queue, so a queue of fifty files does not have to be walked one by one. It is disabled while **Merge** is selected, because a merge is built per file.
+5. **Use this for all remaining** applies the current resolution to every conflict still queued. It is disabled while **Merge** is selected, because a merge is built per file.
 
-Each conflict's remote version is fetched only when its card is shown, one at a time - a text conflict you never open is never downloaded, and a binary card needs no content at all. Conflicts that differ only in whitespace or blank lines are resolved in favour of the sender's version automatically and never reach the dialog. If the remote version of a chosen binary "Remote version" cannot be fetched, that file is skipped rather than overwritten with the local version.
+If the remote version of a chosen binary "Remote version" cannot be fetched, that file is skipped rather than overwritten with the local version.
 
 ## Known Limitations
 
-- **Hidden files and directories are excluded** from the manifest, so they are never synchronized
+- **Hidden files on Windows are excluded** from the manifest (the Windows hidden attribute only - on macOS and Linux dot-files are ordinary files and are synchronized; `.gitignore` and `.filesyncignore` keep their own rules)
 - **Fast Mode is on by default** and can miss a change to a binary or unknown-type file whose size and timestamp are unchanged
-- **Only one dropped file at a time** is accepted, and only one file transfer can be in flight
+- **Only one file transfer can be in flight at a time** (a multi-item drop still travels as a single archive transfer)
 - **A merge cannot be offered for local files above 1 MiB** or files that cannot be read
 - **Text previews are capped** at 512 KiB and 4,000 lines
-- **Maven's minimum version is not enforced** by the build
 
 ## Troubleshooting
 
@@ -203,18 +203,3 @@ For testing on a single machine, use virtual COM port software:
 1. Install [com0com](https://com0com.sourceforge.net/) or similar
 2. Create a virtual COM port pair (e.g., COM10 <-> COM11)
 3. Connect one application instance to COM10 and another to COM11
-
-## Building
-
-```bash
-# Build
-mvn package
-
-# Run tests
-mvn test
-
-# Build without tests
-mvn package -DskipTests
-```
-
-Never run `mvn clean` in this project: `target/` intentionally keeps every previously built JAR as a build history.

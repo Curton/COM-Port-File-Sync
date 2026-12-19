@@ -236,8 +236,9 @@ public class FileChangeDetector {
      *
      * @param directory the directory to scan
      * @param respectGitignore if true, files matching .gitignore patterns will be excluded
-     * @param useQuickHash if true, use file size + lastModified as hash instead of full MD5 for
-     *     faster generation
+     * @param useQuickHash if true (fast mode), text-extension files are still hashed with MD5
+     *     (line-ending normalized), while binary and unknown files use size + lastModified instead
+     *     of a content hash
      */
     public static FileManifest generateManifest(
             File directory, boolean respectGitignore, boolean useQuickHash) throws IOException {
@@ -249,8 +250,9 @@ public class FileChangeDetector {
      *
      * @param directory the directory to scan
      * @param respectGitignore if true, files matching .gitignore patterns will be excluded
-     * @param useQuickHash if true, use file size + lastModified as hash instead of full MD5 for
-     *     faster generation
+     * @param useQuickHash if true (fast mode), text-extension files are still hashed with MD5
+     *     (line-ending normalized), while binary and unknown files use size + lastModified instead
+     *     of a content hash
      * @param progressCallback callback for progress reporting, can be null
      */
     public static FileManifest generateManifest(
@@ -392,7 +394,7 @@ public class FileChangeDetector {
             progressCallback.onStart(totalFiles.get());
         }
 
-        // Always create a hash pool: even in quick mode, text files are hashed (with line-ending
+        // Always create a hash pool: even in fast mode, text files are hashed (with line-ending
         // normalization) so CRLF/LF differences are ignored; binary/unknown files skip hashing.
         ExecutorService hashExecutor = createHashExecutor(resolvedOptions.getHashThreadPoolSize());
         List<Future<?>> hashTasks = new ArrayList<>();
@@ -507,10 +509,10 @@ public class FileChangeDetector {
 
                         FileInfo cachedInfo = cachedFiles.get(relativePath);
                         boolean quickMode = resolvedOptions.isUseQuickHash();
-                        // In quick mode only text-extension files are hashed (with line-ending
+                        // In fast mode only text-extension files are hashed (with line-ending
                         // normalization) so CRLF/LF differences are ignored; binary and unknown
-                        // files rely on size + lastModified alone and are not read. In full mode
-                        // every file is hashed.
+                        // files rely on size + lastModified alone and are not read. With fast mode
+                        // off every file is hashed.
                         boolean needsHash =
                                 !quickMode || CompressionUtil.isTextExtension(relativePath);
 
@@ -573,7 +575,7 @@ public class FileChangeDetector {
                                             });
                             hashTasks.add(future);
                         } else {
-                            // Quick mode, non-text file: rely on size + lastModified only. A
+                            // Fast mode, non-text file: rely on size + lastModified only. A
                             // previously cached checksum is reused for a later full-mode pass, but
                             // only while the cache still describes the bytes on disk. Carrying it
                             // across a metadata change would publish a self-contradictory entry

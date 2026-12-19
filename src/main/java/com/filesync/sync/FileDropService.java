@@ -16,7 +16,10 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.swing.filechooser.FileSystemView;
 
-/** Handles drag-and-drop single file transfer between peers. */
+/**
+ * Handles drag-and-drop file and folder transfer between peers: a lone file goes as a drop-file
+ * transfer, while multiple items or folders are packed into an archive and unpacked in Downloads.
+ */
 public class FileDropService {
 
     private static final String WINDOWS_DOWNLOADS_GUID = "{374DE290-123F-4565-9164-39C4925E467B}";

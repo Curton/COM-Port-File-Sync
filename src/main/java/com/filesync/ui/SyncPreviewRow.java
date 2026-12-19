@@ -36,7 +36,8 @@ final class SyncPreviewRow {
     /**
      * Completion percent of the fetch transferring the peer's version, as reported by the transfer;
      * -1 until it reports anything. An inline (base64) fetch carries no intermediate progress
-     * events, so -1 also means "the percent is unknown", never zero.
+     * events, so -1 also means "the percent is unknown". A reported percent can be 0 after the
+     * first block of a very large transfer.
      */
     private volatile int previewProgressPercent = -1;
 

@@ -23,7 +23,7 @@ import java.util.Set;
  *   <li>R != B (any L): the receiver changed its copy too — pushing the sender's version would
  *       overwrite those changes, so the conflict dialog decides.
  *   <li>B missing (first pairing, or the state store was wiped): the history is unknown, so the
- *       path is treated as a conflict conservative once; the session then records fresh bases.
+ *       path is treated as a conflict conservatively once; the session then records fresh bases.
  *   <li>L or R without a hash (fast mode leaves binaries unhashed): no hash to arbitrate with, so
  *       the timestamps decide exactly as before.
  * </ul>

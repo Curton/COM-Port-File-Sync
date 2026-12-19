@@ -60,11 +60,7 @@ public class TextMergePanel extends JPanel implements ConflictChoicePanel {
     private final boolean mergeAvailable;
     private final java.util.List<Runnable> selectionChangeListeners = new ArrayList<>();
 
-    /**
-     * Register a callback for a change of the selected resolution. The unified dialog uses it to
-     * re-evaluate the controls that depend on the current choice (e.g. "use this for all
-     * remaining").
-     */
+    /** {@inheritDoc} */
     @Override
     public void addSelectionChangeListener(Runnable listener) {
         selectionChangeListeners.add(listener);

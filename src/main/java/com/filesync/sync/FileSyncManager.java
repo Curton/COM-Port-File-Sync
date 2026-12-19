@@ -41,8 +41,9 @@ public class FileSyncManager {
     private static final long DISCONNECT_NOTICE_TIMEOUT_MS = 1000;
 
     /**
-     * Wire payloads above this size use XMODEM instead of inline Base64 for content requests. The
-     * comparison is made on the payload that actually travels, i.e. after compression.
+     * Wire payloads above this size use XMODEM instead of inline Base64 for content requests (the
+     * comparison is made on the compressed payload that actually travels) and for log responses
+     * (compared on the raw UTF-8 length, since logs are sent uncompressed).
      */
     private static final long XMODEM_CONTENT_THRESHOLD = 64 * 1024;
 
