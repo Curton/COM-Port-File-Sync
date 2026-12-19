@@ -8,6 +8,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -64,14 +65,34 @@ public class SerialPortManager {
         this.parity = parity;
     }
 
+    /**
+     * macOS virtual serial devices that are always present but cannot carry a link: the kernel
+     * debug console and the Bluetooth incoming port, each exposed as a cu/tty pair. Hidden from the
+     * port list so they neither clutter the drop-down nor trigger auto-connect.
+     */
+    private static final Set<String> IGNORED_PORT_NAMES =
+            Set.of(
+                    "cu.debug-console",
+                    "tty.debug-console",
+                    "cu.Bluetooth-Incoming-Port",
+                    "tty.Bluetooth-Incoming-Port");
+
     /** Get list of available COM ports */
     public static List<String> getAvailablePorts() {
         List<String> portNames = new ArrayList<>();
         SerialPort[] ports = SerialPort.getCommPorts();
         for (SerialPort port : ports) {
-            portNames.add(port.getSystemPortName());
+            String portName = port.getSystemPortName();
+            if (!isIgnoredPort(portName)) {
+                portNames.add(portName);
+            }
         }
         return portNames;
+    }
+
+    /** Whether the port is one of the macOS virtual devices that can never be a usable link. */
+    static boolean isIgnoredPort(String portName) {
+        return portName != null && IGNORED_PORT_NAMES.contains(portName);
     }
 
     /**
