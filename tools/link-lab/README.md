@@ -354,6 +354,19 @@ decides, and the tests follow whichever side won, so the election stays under te
 | `directionCanBeSwitchedMidSessionAndBackAgain` | mid-session direction switch on a live link, issued immediately after the opening sync: `DIRECTION_CHANGE` hands the sender role to the peer (late handshake echoes at an older role epoch are discarded), traffic flows both ways, link never drops |
 | `anInterruptedTransferAboveFourMiBKeepsItsPrefixAndSendsOnlyTheTailNextTime` | 5 MiB transfer unplugged mid-stage: verified `.filesync-part` prefix is salvaged, reconnect resumes append-only with the missing tail only |
 | `keepRemoteMergeAndSkipResolutionsTakeEffectAndOnlySkipSurvivesTheNextPreview` | conflict resolutions besides local-wins: `KEEP_REMOTE` adopts the receiver's bytes, `MERGE` writes and sends the merged text, `SKIP` moves nothing and resurfaces next preview |
+| `cancelRemoteFetchAbortsTheConflictContentFetchAndTheSessionStaysUsable` | preview conflict fetch cancelled mid-XMODEM: no bytes handed back, peer stops without tearing the link down, follow-up fetch and full sync succeed |
+| `cancellingADeltaTransferLeavesTheTargetUntouchedAndNoStagingFileBehind` | delta transfer cancelled mid-stream: existing base untouched, no `.filesync-part` / `.filesync-delta` residue, retry rides delta and completes |
+| `receiverCancellingAnAppendTransferLeavesTheBaseUntouchedAndTheNextSyncResumesTheTail` | buffered append cancelled by the receiver mid-stream: base intact and no staging residue, the session stays up, next sync sends only the tail |
+| `receiverCancellingADropTransferSavesNothingAndKeepsTheSessionUsable` | drop-file transfer cancelled by the receiver mid-XMODEM: busy guard clears, nothing saved on either side, follow-up sync works |
+| `aSecondUnplugDuringTheResumedAppendKeepsTheNewPrefixAndResumesAgain` | 5.5 MiB file unplugged during the initial staged receive and again during the staged (>4 MiB) append resume: both salvages keep a strict prefix, third session completes via the final tail |
+| `aHeaderChangeAfterTheFirstInterruptionAbandonsAppendAndFallsBackToFullTransfer` | sender edits the file header after an interrupted append: preview raises a conflict, the file is neither append-resumable nor a delta candidate, and a full transfer replaces the stale prefix |
+| `aDirectionChangeDuringATransferIsRejectedAndTheTransferCompletes` | mid-sync DIRECTION_CHANGE frame is ignored while the transfer-busy guard is true and `previewSync` refuses to start; sender role and shared epoch stay unchanged |
+| `simultaneousDirectionSwitchesFromBothEndsConvergeToComplementaryRoles` | both ends flip direction concurrently (including an unannounced epoch skew): every round settles on one sender / one receiver at one shared epoch and the session still syncs |
+| `reconnectTieBreakAndEpochConflictConvergeToASingleSender` | equal-priority reconnect with differing role epochs: the higher tie-breaker is elected sender and both settle on max(local, remote)+1; swapping the tie-breaker elects the other side |
+| `partialRetryAndPartialSkipOfLockedWritesResolveIndependentlyAndArbitrateCleanly` | four locked receiver files: retry A/B and skip C/D shrink the pending queue independently; the next preview treats the skipped files as plain transfers and a later edit to a retried file still transfers silently |
+| `fastModeCombinesWithAppendDeltaAndRenames` | Fast Mode with a text append, a binary mid-file delta, a hashed text rename paired as a move, and an unhashed binary rename falling back to strict delete + full transfer |
+| `fastModeLargeUnhashedBinaryConflictFetchesAndAdoptsTheRemoteVersion` | Fast Mode large binary conflict with no MD5s: content fetch rides XMODEM, `KEEP_REMOTE` adopts the receiver's bytes locally, next preview is clean |
+| `strictModeRmdirLeavesReceiverIgnoredNonEmptyDirectoriesIntact` | strict-mode RMDIR: receiver `.filesyncignore` hides ignored files/subtrees from the manifest, so they are never scheduled; an ignored file racing a planned RMDIR makes the receiver's non-empty guard refuse it while a truly empty directory is removed |
 
 `SyncFeaturePathsTest` adds the sync-feature paths the scenarios above do not reach: rename
 propagation (hash-paired `FILE_RENAME` move instead of transfer+delete), the append-only tail
@@ -364,9 +377,15 @@ skip-all, then convergence on a later sync), strict-mode ("Mirror Mode") empty-d
 and removal on the receiver, a line-ending-only change (LF ↔ CRLF) not being treated as modified,
 and a multi-item drop packed into one archive with a repeated drop renamed to `name (1).ext`.
 
-The remaining e2e classes in the same package: `FastModeSyncTest`, `DirectionSwitchE2ETest`,
-`InterruptedResumeE2ETest` and `ConflictResolutionE2ETest` (the last four rows of the table),
-`DeltaEdgeCaseSyncTest` (delta-encoder edge shapes,
+The other e2e classes in the same package: `FastModeSyncTest`, `DirectionSwitchE2ETest`,
+`InterruptedResumeE2ETest` and `ConflictResolutionE2ETest` (table rows above),
+`ProtocolCancelAndInterruptE2ETest` (cancel of the preview conflict fetch, delta, append and drop
+transfers), `ResumeDoubleInterruptionE2ETest` (second unplug during an append resume and header
+invalidation of a salvaged prefix), `RoleConcurrencyE2ETest` (mid-transfer direction rejection,
+simultaneous switches and reconnect tie-breaker / epoch convergence),
+`PendingWriteSelectionE2ETest` (partial retry / skip of multiple locked writes),
+`ModeCombinationE2ETest` (Fast Mode + append/delta/rename/unhashed binary conflict, strict-mode
+RMDIR vs receiver `.filesyncignore`), `DeltaEdgeCaseSyncTest` (delta-encoder edge shapes,
 all-literal fallback, wrapped ring-window matches, large coalesced COPY runs), `MultiFileDeltaSyncTest`
 (30 paths requested in one `DELTA_SIG_REQ` exchange), `ProtocolPathsE2ETest` (rename rejection
 fallback, idle shared text and its XMODEM variant, content/log fetches crossing the XMODEM threshold,
@@ -405,7 +424,7 @@ only the wire-model unit tests). It runs:
 
 - in CI, from the GitHub Actions **"link-lab regression"** workflow (`.github/workflows/link-lab.yml`)
   — manual dispatch only, never on push or pull request;
-- locally on demand: `mvn -o test -Pe2e` in this directory (all unit and e2e tests, ~3.5 minutes).
+- locally on demand: `mvn -o test -Pe2e` in this directory (all unit and e2e tests, ~4.5 minutes).
 
 ## 10. Development notes
 
