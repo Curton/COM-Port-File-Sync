@@ -12,7 +12,9 @@ import com.filesync.lab.peer.RemotePeer;
 import com.filesync.lab.port.DuplexLink;
 import com.filesync.sync.ConflictAnalyzer;
 import com.filesync.sync.ConflictInfo;
+import com.filesync.sync.FileChangeDetector;
 import com.filesync.sync.SyncPreviewPlan;
+import com.filesync.sync.SyncStateStore;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -31,10 +33,12 @@ import org.junit.jupiter.api.Timeout;
 /**
  * The conflict resolutions the UI applies besides the default local-wins: KEEP_REMOTE (the sender
  * adopts the receiver's bytes and both ends record the adopted state as confirmed), MERGE (the
- * merged text is written locally and sent to the receiver), and SKIP (neither side moves, and the
- * divergence must resurface on the next preview because nothing was confirmed). The headless
- * harness drives the same objects {@code SyncController} drives: preview conflicts, fetch the
- * remote bytes, filter trivial diffs, set resolution/merged content, then run the session.
+ * merged text is written locally and sent to the receiver), SKIP (neither side moves, and the
+ * divergence must resurface on the next preview because nothing was confirmed), {@link
+ * ConflictInfo.ApplyTarget#REMOTE_ONLY}, binary KEEP_LOCAL/KEEP_REMOTE, and the UNRESOLVED
+ * sender-wins fallback. The headless harness drives the same objects {@code SyncController} drives:
+ * preview conflicts, fetch the remote bytes, filter trivial diffs, set resolution/merged content,
+ * then run the session.
  */
 class ConflictResolutionE2ETest {
 
@@ -169,6 +173,173 @@ class ConflictResolutionE2ETest {
                 next.getFilesToTransfer().stream()
                         .noneMatch(fi -> fi.getPath().equals("merge-text.txt")),
                 "the merged text must not be transferred again: " + next.getFilesToTransfer());
+    }
+
+    @Test
+    @Timeout(240)
+    void mergeAndKeepRemoteWithRemoteOnlyLeaveLocalUntouchedAndTrackBaseline() throws Exception {
+        RemotePeer sender = sender();
+        RemotePeer receiver = receiver();
+
+        byte[] senderMerge = "line one\nsender local only\n".getBytes(StandardCharsets.UTF_8);
+        byte[] receiverMerge = "line one\nreceiver old\n".getBytes(StandardCharsets.UTF_8);
+        byte[] mergedBytes =
+                "line one\nsender local only\nreceiver merged\n".getBytes(StandardCharsets.UTF_8);
+        byte[] senderKeepRemote = "sender keep-remote local\n".getBytes(StandardCharsets.UTF_8);
+        byte[] receiverKeepRemote =
+                "receiver keep-remote remote\n".getBytes(StandardCharsets.UTF_8);
+
+        writeFile(sender.workspace(), "merge-remote-only.txt", senderMerge);
+        writeFile(receiver.workspace(), "merge-remote-only.txt", receiverMerge);
+        writeFile(sender.workspace(), "keep-remote-only.txt", senderKeepRemote);
+        writeFile(receiver.workspace(), "keep-remote-only.txt", receiverKeepRemote);
+
+        SyncPreviewPlan plan = sender.manager().previewSync();
+        List<ConflictInfo> conflicts = new ArrayList<>(plan.getConflicts());
+        assertEquals(2, conflicts.size());
+        for (ConflictInfo conflict : conflicts) {
+            byte[] remote = sender.fetchContent(conflict.getPath());
+            assertNotNull(remote);
+            conflict.setRemoteContent(remote);
+        }
+
+        ConflictInfo merge = conflictOf(conflicts, "merge-remote-only.txt");
+        merge.setMergedContent(new String(mergedBytes, StandardCharsets.UTF_8));
+        merge.setApplyTarget(ConflictInfo.ApplyTarget.REMOTE_ONLY);
+        merge.setResolution(ConflictInfo.Resolution.MERGE);
+
+        ConflictInfo keepRemote = conflictOf(conflicts, "keep-remote-only.txt");
+        keepRemote.setApplyTarget(ConflictInfo.ApplyTarget.REMOTE_ONLY);
+        keepRemote.setResolution(ConflictInfo.Resolution.KEEP_REMOTE);
+
+        sender.manager().initiateSync(plan);
+        awaitFileContent(receiver.workspace(), "merge-remote-only.txt", mergedBytes);
+        awaitSyncIdle();
+
+        // REMOTE_ONLY must never overwrite the sender's local files.
+        assertArrayEquals(
+                senderMerge,
+                Files.readAllBytes(new File(sender.workspace(), "merge-remote-only.txt").toPath()),
+                "MERGE + REMOTE_ONLY must not overwrite local file");
+        assertArrayEquals(
+                senderKeepRemote,
+                Files.readAllBytes(new File(sender.workspace(), "keep-remote-only.txt").toPath()),
+                "KEEP_REMOTE + REMOTE_ONLY must not overwrite local file");
+        assertArrayEquals(
+                receiverKeepRemote,
+                Files.readAllBytes(new File(receiver.workspace(), "keep-remote-only.txt").toPath()),
+                "KEEP_REMOTE + REMOTE_ONLY must leave receiver untouched");
+
+        // Baseline state: MERGE + REMOTE_ONLY confirmed the merged content written to receiver;
+        // KEEP_REMOTE + REMOTE_ONLY did not adopt locally, so no base was recorded.
+        SyncStateStore senderStore = SyncStateStore.forFolder(sender.workspace());
+        SyncStateStore.Confirmed mergedBase = senderStore.base("merge-remote-only.txt");
+        assertNotNull(mergedBase, "MERGE + REMOTE_ONLY must confirm the merged content as base");
+        assertEquals(FileChangeDetector.manifestMd5(mergedBytes), mergedBase.md5());
+        assertEquals(
+                null,
+                senderStore.base("keep-remote-only.txt"),
+                "KEEP_REMOTE + REMOTE_ONLY must not record a confirmed base");
+
+        // Next preview: merge-remote-only.txt has R == B and L != R, so it is a clean one-sided
+        // transfer (no conflict); keep-remote-only.txt still has no base and resurfaces as a
+        // conflict.
+        SyncPreviewPlan next = sender.manager().previewSync();
+        assertEquals(
+                List.of("keep-remote-only.txt"),
+                next.getConflicts().stream()
+                        .map(ConflictInfo::getPath)
+                        .sorted()
+                        .collect(Collectors.toList()),
+                "only keep-remote-only.txt should remain a conflict: " + next.getConflicts());
+        assertTrue(
+                next.getFilesToTransfer().stream()
+                        .anyMatch(fi -> fi.getPath().equals("merge-remote-only.txt")),
+                "merge-remote-only.txt should now be a plain one-sided transfer");
+    }
+
+    @Test
+    @Timeout(240)
+    void binaryConflictsKeepLocalAndKeepRemoteConvergeBothSides() throws Exception {
+        RemotePeer sender = sender();
+        RemotePeer receiver = receiver();
+
+        byte[] senderKeepLocal = randomBytes(11, 4_096);
+        byte[] receiverKeepLocal = randomBytes(12, 4_100);
+        byte[] senderKeepRemote = randomBytes(21, 5_000);
+        byte[] receiverKeepRemote = randomBytes(22, 5_010);
+
+        writeFile(sender.workspace(), "bin-keep-local.bin", senderKeepLocal);
+        writeFile(receiver.workspace(), "bin-keep-local.bin", receiverKeepLocal);
+        writeFile(sender.workspace(), "bin-keep-remote.bin", senderKeepRemote);
+        writeFile(receiver.workspace(), "bin-keep-remote.bin", receiverKeepRemote);
+
+        SyncPreviewPlan plan = sender.manager().previewSync();
+        List<ConflictInfo> conflicts = new ArrayList<>(plan.getConflicts());
+        assertEquals(2, conflicts.size());
+        for (ConflictInfo conflict : conflicts) {
+            assertTrue(conflict.isBinary(), "expected binary conflict for " + conflict.getPath());
+            byte[] remote = sender.fetchContent(conflict.getPath());
+            assertNotNull(remote);
+            conflict.setRemoteContent(remote);
+        }
+
+        conflictOf(conflicts, "bin-keep-local.bin")
+                .setResolution(ConflictInfo.Resolution.KEEP_LOCAL);
+        conflictOf(conflicts, "bin-keep-remote.bin")
+                .setResolution(ConflictInfo.Resolution.KEEP_REMOTE);
+
+        sender.manager().initiateSync(plan);
+        awaitFileContent(receiver.workspace(), "bin-keep-local.bin", senderKeepLocal);
+        awaitFileContent(sender.workspace(), "bin-keep-remote.bin", receiverKeepRemote);
+        awaitSyncIdle();
+
+        assertArrayEquals(
+                senderKeepLocal,
+                Files.readAllBytes(new File(sender.workspace(), "bin-keep-local.bin").toPath()));
+        assertArrayEquals(
+                receiverKeepRemote,
+                Files.readAllBytes(new File(receiver.workspace(), "bin-keep-remote.bin").toPath()));
+
+        SyncPreviewPlan next = sender.manager().previewSync();
+        assertTrue(next.getConflicts().isEmpty(), "both binary conflicts must be settled");
+        assertTrue(next.getFilesToTransfer().isEmpty(), "no re-transfer after binary convergence");
+    }
+
+    @Test
+    @Timeout(240)
+    void unresolvedConflictsDefaultToSenderWins() throws Exception {
+        RemotePeer sender = sender();
+        RemotePeer receiver = receiver();
+
+        byte[] senderText = "sender wins text\n".getBytes(StandardCharsets.UTF_8);
+        byte[] receiverText = "receiver loses text\n".getBytes(StandardCharsets.UTF_8);
+        byte[] senderBin = randomBytes(31, 3_500);
+        byte[] receiverBin = randomBytes(32, 3_505);
+
+        writeFile(sender.workspace(), "unresolved.txt", senderText);
+        writeFile(receiver.workspace(), "unresolved.txt", receiverText);
+        writeFile(sender.workspace(), "unresolved.bin", senderBin);
+        writeFile(receiver.workspace(), "unresolved.bin", receiverBin);
+
+        SyncPreviewPlan plan = sender.manager().previewSync();
+        assertEquals(2, plan.getConflicts().size());
+        for (ConflictInfo conflict : plan.getConflicts()) {
+            assertEquals(
+                    ConflictInfo.Resolution.UNRESOLVED,
+                    conflict.getResolution(),
+                    "fresh preview conflicts must start UNRESOLVED");
+        }
+
+        // Sync directly without resolving: default behavior is sender wins.
+        sender.manager().initiateSync(plan);
+        awaitFileContent(receiver.workspace(), "unresolved.txt", senderText);
+        awaitFileContent(receiver.workspace(), "unresolved.bin", senderBin);
+        awaitSyncIdle();
+
+        SyncPreviewPlan next = sender.manager().previewSync();
+        assertTrue(next.getConflicts().isEmpty(), "unresolved conflicts settled by sender-wins");
+        assertTrue(next.getFilesToTransfer().isEmpty(), "both sides now match");
     }
 
     // ------------------------------------------------------------------------------ helpers

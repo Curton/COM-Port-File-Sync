@@ -179,6 +179,10 @@ public final class LinkSerialPortManager extends SerialPortManager {
     @Override
     public void close() {
         open = false;
+        if (outbound != null) {
+            outbound.drainAndClose(250);
+            outbound = null;
+        }
         closeChannels();
         closeDeviceStreams();
         if (serialPort != null && serialPort.isOpen()) {

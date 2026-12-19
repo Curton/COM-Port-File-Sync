@@ -462,6 +462,22 @@ public final class WireChannel implements AutoCloseable {
         return closed;
     }
 
+    /**
+     * Waits briefly for already-scheduled outbound bytes (such as a trailing disconnect frame) to
+     * reach the underlying stream before closing the channel.
+     */
+    public void drainAndClose(long maxWaitMs) {
+        if (kind == Kind.OUTBOUND && !closed && maxWaitMs > 0) {
+            long deadline = System.currentTimeMillis() + maxWaitMs;
+            while (!closed
+                    && stats.releasedBytes() < stats.offeredBytes()
+                    && System.currentTimeMillis() < deadline) {
+                LockSupport.parkNanos(1_000_000);
+            }
+        }
+        close();
+    }
+
     @Override
     public void close() {
         if (closed) {
