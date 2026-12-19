@@ -1964,12 +1964,20 @@ public class SyncCoordinator {
         eventBus.post(new SyncEvent.SyncCompleteEvent());
     }
 
-    public void handleFileDelete(String relativePath) throws IOException {
+    public void handleFileDelete(String relativePath) {
         File syncFolder = syncFolderSupplier.get();
         if (syncFolder == null) {
             return;
         }
-        File fileToDelete = resolveSafe(syncFolder, relativePath);
+        File fileToDelete;
+        try {
+            fileToDelete = resolveSafe(syncFolder, relativePath);
+        } catch (IOException e) {
+            // A malformed or escaping path is a rejected command, not a dead link: report it like
+            // handleMkdir/handleRmdir do and keep the listener loop running for the next frame.
+            eventBus.post(new SyncEvent.ErrorEvent("Invalid path: " + e.getMessage()));
+            return;
+        }
         if (fileToDelete.exists() && fileToDelete.isFile()) {
             eventBus.post(new SyncEvent.LogEvent("Deleting file: " + relativePath));
             if (fileToDelete.delete()) {

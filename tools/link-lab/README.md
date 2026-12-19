@@ -368,6 +368,17 @@ fallback, idle shared text and its XMODEM variant, content/log fetches crossing 
 mid-transfer cancel), `XmodemOverDuplexLinkTest` (bare `XModemTransfer` over the emulated link, no
 app layer) and `DrainStragglerCTest` (the adaptive `'C'`-straggler drain pause and its packet count).
 
+Boundary, rename-topology and auxiliary-protocol paths have their own classes:
+`BoundaryDataAndPathE2ETest` covers zero-byte files (initial empty, empty→non-empty and
+non-empty→empty truncation without broken delta/append handling) plus Unicode and special-character
+paths (Chinese, spaces, parentheses, `%` and, where the filesystem allows it, `|`) through manifest,
+delta, rename, delete and drop. `RenameTopologyE2ETest` covers case-only renames under both
+case-insensitive and case-sensitive receiver semantics, an `a.txt ↔ b.txt` swap and an overlapping
+`a → b → c` rename chain. `AuxiliaryProtocolE2ETest` covers the `CMD_LOG_MARKER_REQ` / `TimeSyncMarker`
+exchange before a remote-log fetch and injected traversal or absolute-path `FILE_DATA`,
+`FILE_DELETE`, `FILE_RENAME` and `DROP_FILE` frames (rejected or sanitized without escaping the
+receiver's folder).
+
 Operational notes for these tests:
 
 - Roles re-negotiate after every session rebuild, so which side is sender/receiver is read fresh

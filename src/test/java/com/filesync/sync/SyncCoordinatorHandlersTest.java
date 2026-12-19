@@ -248,6 +248,20 @@ class SyncCoordinatorHandlersTest {
     }
 
     @Test
+    void handleFileDeleteRejectsTraversalPathWithoutThrowing() throws Exception {
+        File syncFolder = folder("delete-traversal");
+        SyncCoordinator coordinator = coordinator(syncFolder);
+        File outside = tempDir.resolve("outside-victim.txt").toFile();
+        Files.writeString(outside.toPath(), "keep");
+
+        coordinator.handleFileDelete("../" + outside.getName());
+
+        assertTrue(outside.isFile(), "traversal target outside the sync folder must survive");
+        assertEquals("keep", Files.readString(outside.toPath()));
+        assertTrue(hasError("Path traversal rejected"));
+    }
+
+    @Test
     void handleMkdirReportsInvalidOccupiedAndFailedPaths() throws Exception {
         File syncFolder = folder("mkdir");
         SyncCoordinator coordinator = coordinator(syncFolder);
