@@ -364,6 +364,11 @@ public class FileSyncManager {
         return roleNegotiationService.isRoleNegotiated();
     }
 
+    /** Current version of the role state; see {@link RoleNegotiationService#getRoleEpoch()}. */
+    public long getRoleEpoch() {
+        return roleNegotiationService.getRoleEpoch();
+    }
+
     public boolean wasManuallyDisconnected() {
         return wasManuallyDisconnected.get();
     }
@@ -1317,6 +1322,23 @@ public class FileSyncManager {
         }
     }
 
+    /**
+     * Parses an optional role-epoch frame parameter (the third ROLE_NEGOTIATE parameter or the
+     * second DIRECTION_CHANGE one). Absent, empty or unparseable values fall back to {@link
+     * RoleNegotiationService#UNVERSIONED_EPOCH}, which keeps the pre-epoch unconditional
+     * behaviour instead of dropping the announcement.
+     */
+    private static long parseOptionalRoleEpoch(String rawEpoch) {
+        if (rawEpoch == null || rawEpoch.isBlank()) {
+            return RoleNegotiationService.UNVERSIONED_EPOCH;
+        }
+        try {
+            return Long.parseLong(rawEpoch.trim());
+        } catch (NumberFormatException e) {
+            return RoleNegotiationService.UNVERSIONED_EPOCH;
+        }
+    }
+
     private void handleIncomingMessage(SyncProtocol.Message msg) throws IOException {
         switch (msg.getCommand()) {
             case SyncProtocol.CMD_MANIFEST_REQ -> {
@@ -1441,8 +1463,11 @@ public class FileSyncManager {
                                     "Ignoring direction change during data transfer"));
                 } else {
                     // handleDirectionChange fires the negotiated callback, which flushes any
-                    // shared text queued while the session was un-negotiated.
-                    roleNegotiationService.handleDirectionChange(msg.getParamAsBoolean(0));
+                    // shared text queued while the session was un-negotiated. The optional second
+                    // parameter is the peer's role epoch; a frame without one (older peer or a
+                    // hand-injected frame) is unversioned and always accepted.
+                    roleNegotiationService.handleDirectionChange(
+                            msg.getParamAsBoolean(0), parseOptionalRoleEpoch(msg.getParam(1)));
                 }
             }
             case SyncProtocol.CMD_SYNC_COMPLETE -> syncCoordinator.handleSyncComplete();
@@ -1484,7 +1509,10 @@ public class FileSyncManager {
             case SyncProtocol.CMD_ROLE_NEGOTIATE -> {
                 long remotePriority = msg.getParamAsLong(0);
                 long remoteTieBreaker = msg.getParamAsLong(1);
-                roleNegotiationService.handleRoleNegotiate(remotePriority, remoteTieBreaker);
+                roleNegotiationService.handleRoleNegotiate(
+                        remotePriority,
+                        remoteTieBreaker,
+                        parseOptionalRoleEpoch(msg.getParam(2)));
             }
             case SyncProtocol.CMD_FILE_DELETE -> syncCoordinator.handleFileDelete(msg.getParam(0));
             case SyncProtocol.CMD_FILE_RENAME -> syncCoordinator.handleFileRename(msg);

@@ -2496,6 +2496,75 @@ class FileSyncManagerTest {
     }
 
     @Test
+    void versionedDirectionChangeDropsStaleEpochsAndAdoptsNewerOnes() throws Exception {
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        try {
+            // setIsSender(true) starts the local role at epoch 1; the user flip takes epoch 2.
+            startConnectedAsSender(fsm, serial);
+            assertTrue(fsm.isSender());
+            fsm.setIsSender(false);
+            assertFalse(fsm.isSender());
+            events.clear();
+
+            // A late handshake echo from the superseded epoch 1 says "the peer is receiver",
+            // which under the old rule reverted the flip. It must be ignored now.
+            serial.feedLine("[[SYNC:DIRECTION_CHANGE:false:1]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.LogEvent le
+                                                            && le.getMessage()
+                                                                    .contains(
+                                                                            "Ignoring stale"
+                                                                                    + " direction"
+                                                                                    + " change")),
+                    Duration.ofSeconds(5));
+            assertFalse(fsm.isSender(), "stale epoch must not revert the manual switch");
+            assertTrue(
+                    events.stream().noneMatch(e -> e instanceof SyncEvent.DirectionEvent),
+                    "stale frame must not post a direction event");
+
+            // A genuine switch announced at a newer epoch is adopted and becomes the shared
+            // version: the peer is now the receiver (remoteSender=false → local sender).
+            serial.feedLine("[[SYNC:DIRECTION_CHANGE:false:5]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.DirectionEvent de
+                                                            && de.isSender()),
+                    Duration.ofSeconds(5));
+            assertTrue(fsm.isSender());
+            assertEquals(5L, fsm.getRoleEpoch());
+
+            // And the old epoch stays stale even after the newer state was adopted.
+            events.clear();
+            serial.feedLine("[[SYNC:DIRECTION_CHANGE:true:4]]");
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.LogEvent le
+                                                            && le.getMessage()
+                                                                    .contains(
+                                                                            "Ignoring stale"
+                                                                                    + " direction"
+                                                                                    + " change")),
+                    Duration.ofSeconds(5));
+            assertTrue(fsm.isSender(), "epoch 4 must not override the adopted epoch 5");
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
+    @Test
     void malformedAndMiscFramesAreHandledByListener() throws Exception {
         ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
         FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));

@@ -242,8 +242,9 @@ class SyncProtocolMessageParsingTest {
         assertFramed(SyncProtocol::sendDisconnect, "[[SYNC:DISCONNECT]]");
         assertFramed(SyncProtocol::sendCancelCommand, "[[SYNC:CANCEL]]");
         assertFramed(p -> p.sendError("something failed"), "ERROR", "something failed");
-        assertFramed(p -> p.sendDirectionChange(true), "DIRECTION_CHANGE", "true");
-        assertFramed(p -> p.sendRoleNegotiate(100L, 200L), "ROLE_NEGOTIATE", "100", "200");
+        assertFramed(p -> p.sendDirectionChange(true, 7L), "DIRECTION_CHANGE", "true", "7");
+        assertFramed(
+                p -> p.sendRoleNegotiate(100L, 200L, 9L), "ROLE_NEGOTIATE", "100", "200", "9");
         assertFramed(p -> p.sendFileDelete("sub/file.txt"), "FILE_DELETE", "sub/file.txt");
         assertFramed(p -> p.sendMkdir("newdir"), "MKDIR", "newdir");
         assertFramed(p -> p.sendRmdir("olddir"), "RMDIR", "olddir");

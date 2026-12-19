@@ -2441,9 +2441,15 @@ public class SyncProtocol {
                 data, "Log transfer cancelled by receiver", "Failed to send log via XMODEM");
     }
 
-    /** Send direction change notification */
-    public void sendDirectionChange(boolean isSender) throws IOException {
-        sendCommand(CMD_DIRECTION_CHANGE, String.valueOf(isSender));
+    /**
+     * Send a direction-change notification: this side's role plus the role epoch it belongs to.
+     * The epoch is the shared logical version of the agreed role state (see {@code
+     * RoleNegotiationService}); a receiver ignores an announcement whose epoch is older than the
+     * role state it already holds, so a late announcement cannot revert a newer role.
+     */
+    public void sendDirectionChange(boolean isSender, long roleEpoch) throws IOException {
+        sendCommand(
+                CMD_DIRECTION_CHANGE, String.valueOf(isSender), String.valueOf(roleEpoch));
     }
 
     /** Send acknowledgment */
@@ -2788,12 +2794,25 @@ public class SyncProtocol {
 
     /** Send role negotiation with the given priority and the default tie-breaker (0). */
     public void sendRoleNegotiate(long priority) throws IOException {
-        sendRoleNegotiate(priority, 0L);
+        sendRoleNegotiate(priority, 0L, 0L);
     }
 
-    /** Send role negotiation with priority and tie-breaker values. */
+    /** Send role negotiation with priority and tie-breaker values, at role epoch 0. */
     public void sendRoleNegotiate(long priority, long tieBreaker) throws IOException {
-        sendCommand(CMD_ROLE_NEGOTIATE, String.valueOf(priority), String.valueOf(tieBreaker));
+        sendRoleNegotiate(priority, tieBreaker, 0L);
+    }
+
+    /**
+     * Send role negotiation with priority, tie-breaker and the sender's current role epoch. The
+     * epoch lets a side that still carries a higher version from an earlier session converge: the
+     * settled state takes {@code max(local, remote) + 1} on both ends.
+     */
+    public void sendRoleNegotiate(long priority, long tieBreaker, long roleEpoch) throws IOException {
+        sendCommand(
+                CMD_ROLE_NEGOTIATE,
+                String.valueOf(priority),
+                String.valueOf(tieBreaker),
+                String.valueOf(roleEpoch));
     }
 
     /** Send file delete command to delete a file on remote */

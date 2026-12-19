@@ -303,6 +303,114 @@ class RoleNegotiationServiceTest {
         assertTrue(eventBus.hasDirectionEvent(true));
     }
 
+    @Test
+    void settledNegotiationTakesTheSameEpochOnBothEndsFromTheTwoRequests() throws Exception {
+        // Local epoch 3 (kept from an earlier session), peer arrives with epoch 5: both ends
+        // compute max(3, 5) + 1 = 6, so the settled role state is versioned identically.
+        setField("roleEpoch", 3L);
+
+        service.handleRoleNegotiate(0L, 0L, 5L);
+
+        assertEquals(6L, service.getRoleEpoch());
+        assertEquals(
+                6L, protocol.sentRoleEpoch, "the ROLE_NEGOTIATE reply carries the settled epoch");
+    }
+
+    @Test
+    void staleDirectionChangeEchoDoesNotRevertAManualSwitch() throws IOException {
+        // Fresh session: negotiation settles this side as sender at epoch 1. The peer echoes the
+        // settled role back as a reply to the ROLE_NEGOTIATE that was still in flight.
+        service.handleRoleNegotiate(0L, 0L, 0L);
+        assertTrue(service.isSender());
+        long settledEpoch = service.getRoleEpoch();
+        assertEquals(1L, settledEpoch);
+
+        // The user flips the direction right away: the new role state takes epoch 2.
+        service.setSender(false);
+        protocol.directionChangeSent = false;
+        service.notifyDirectionChange();
+        assertFalse(protocol.lastDirectionChangeValue);
+        long switchedEpoch = protocol.lastDirectionChangeEpoch;
+        assertTrue(switchedEpoch > settledEpoch, "a manual switch announces a newer epoch");
+
+        eventBus.clearEvents();
+        // The late handshake echo still says "the peer is receiver" (which used to flip us back
+        // to sender), but it was produced for the superseded epoch 1.
+        service.handleDirectionChange(false, settledEpoch);
+
+        assertFalse(service.isSender(), "a stale echo must not revert the manual switch");
+        assertEquals(switchedEpoch, service.getRoleEpoch());
+        assertFalse(eventBus.hasDirectionEvent(true), "no role change event for a stale frame");
+        assertTrue(
+                eventBus.getEvents().stream()
+                        .anyMatch(
+                                e ->
+                                        e instanceof SyncEvent.LogEvent log
+                                                && log.getMessage()
+                                                        .contains("Ignoring stale direction")),
+                "the stale frame should be logged as ignored");
+    }
+
+    @Test
+    void directionChangeAtANewerEpochIsAdoptedAndSetsTheSharedEpoch() throws IOException {
+        service.handleRoleNegotiate(0L, 0L, 0L); // sender at epoch 1
+        assertTrue(service.isSender());
+        eventBus.clearEvents();
+
+        service.handleDirectionChange(false, 5L); // peer switched to receiver at epoch 5
+
+        assertTrue(service.isSender());
+        assertEquals(5L, service.getRoleEpoch());
+        assertFalse(eventBus.hasDirectionEvent(true), "unchanged role is not re-announced");
+
+        protocol.directionChangeSent = false;
+        service.notifyDirectionChange();
+        assertEquals(5L, protocol.lastDirectionChangeEpoch);
+    }
+
+    @Test
+    void unversionedDirectionChangeIsStillAcceptedAndTakesAFreshEpoch() {
+        service.handleRoleNegotiate(0L, 0L, 0L); // sender at epoch 1
+        assertEquals(1L, service.getRoleEpoch());
+
+        service.handleDirectionChange(false); // legacy frame, no epoch
+
+        assertTrue(service.isSender());
+        assertEquals(2L, service.getRoleEpoch(), "an unversioned frame advances the local epoch");
+
+        // A later versioned announcement at the old epoch is now stale.
+        service.handleDirectionChange(false, 1L);
+        assertTrue(service.isSender());
+        assertEquals(2L, service.getRoleEpoch());
+    }
+
+    @Test
+    void localRoleOriginsBumpTheEpoch() {
+        assertEquals(0L, service.getRoleEpoch());
+        service.setSender(false);
+        assertEquals(1L, service.getRoleEpoch());
+        service.setSender(true);
+        assertEquals(2L, service.getRoleEpoch());
+
+        roleNegotiated.set(false);
+        assertTrue(service.confirmCurrentRoleIfNeeded(false));
+        assertEquals(3L, service.getRoleEpoch());
+        assertFalse(service.confirmCurrentRoleIfNeeded(true));
+        assertEquals(3L, service.getRoleEpoch(), "no bump when the role is already settled");
+    }
+
+    @Test
+    void resetForReconnectKeepsTheEpochSoAFreshSettlementStaysAboveIt() throws IOException {
+        service.handleRoleNegotiate(0L, 0L, 0L); // epoch 1
+        service.setSender(false); // epoch 2
+
+        service.resetForReconnect();
+
+        assertEquals(2L, service.getRoleEpoch(), "the epoch survives a reconnect");
+        service.handleRoleNegotiate(0L, 0L, 0L);
+        assertEquals(3L, service.getRoleEpoch());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void notifyDirectionChangeSendsProtocolMessage(boolean sender) throws IOException {
@@ -420,6 +528,8 @@ class RoleNegotiationServiceTest {
         boolean roleNegotiateSent = false;
         boolean directionChangeSent = false;
         boolean lastDirectionChangeValue = false;
+        long lastDirectionChangeEpoch = Long.MIN_VALUE;
+        long sentRoleEpoch = Long.MIN_VALUE;
         boolean shouldThrowIOException = false;
         private long sentPriority;
         private long sentTieBreaker;
@@ -429,22 +539,25 @@ class RoleNegotiationServiceTest {
         }
 
         @Override
-        public void sendRoleNegotiate(long priority, long tieBreaker) throws IOException {
+        public void sendRoleNegotiate(long priority, long tieBreaker, long roleEpoch)
+                throws IOException {
             if (shouldThrowIOException) {
                 throw new IOException("Simulated IO error");
             }
             roleNegotiateSent = true;
             sentPriority = priority;
             sentTieBreaker = tieBreaker;
+            sentRoleEpoch = roleEpoch;
         }
 
         @Override
-        public void sendDirectionChange(boolean isSender) throws IOException {
+        public void sendDirectionChange(boolean isSender, long roleEpoch) throws IOException {
             if (shouldThrowIOException) {
                 throw new IOException("Simulated IO error");
             }
             directionChangeSent = true;
             lastDirectionChangeValue = isSender;
+            lastDirectionChangeEpoch = roleEpoch;
         }
 
         long getSentPriority() {
