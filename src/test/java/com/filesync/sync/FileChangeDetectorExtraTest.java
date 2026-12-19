@@ -13,6 +13,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.DosFileAttributes;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -142,9 +144,15 @@ class FileChangeDetectorExtraTest {
         Files.writeString(dir.resolve(FileChangeDetector.CASE_PROBE_PREFIX + "abcAb"), "probe");
         Path hidden = dir.resolve("hidden.txt");
         Files.writeString(hidden, "hidden");
-        boolean hiddenApplied = true;
+        // Setting the DOS attribute can succeed on Linux too (the dos view is backed by a user
+        // xattr there), but the manifest walk reads BasicFileAttributes, which on Unix is
+        // UnixFileAttributes and never exposes DOS hidden state. Only treat the attribute as
+        // applied when the walk's own attribute type sees it (Windows).
+        boolean hiddenApplied = false;
         try {
             Files.setAttribute(hidden, "dos:hidden", true);
+            BasicFileAttributes attrs = Files.readAttributes(hidden, BasicFileAttributes.class);
+            hiddenApplied = attrs instanceof DosFileAttributes dos && dos.isHidden();
         } catch (UnsupportedOperationException | IOException e) {
             hiddenApplied = false;
         }

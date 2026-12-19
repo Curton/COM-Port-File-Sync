@@ -15,6 +15,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
@@ -295,16 +297,22 @@ class BoundaryDataAndPathE2ETest {
     }
 
     private static boolean canCreatePipeName(File dir) {
-        File probe = new File(dir, "pipe-|-" + System.nanoTime());
+        Path probe;
         try {
-            Files.write(probe.toPath(), new byte[] {1});
-            return probe.isFile();
+            probe = new File(dir, "pipe-|-" + System.nanoTime()).toPath();
+        } catch (InvalidPathException e) {
+            // Windows rejects '|' in the path syntax itself, before any filesystem call.
+            return false;
+        }
+        try {
+            Files.write(probe, new byte[] {1});
+            return Files.isRegularFile(probe);
         } catch (IOException | RuntimeException e) {
             return false;
         } finally {
             try {
-                Files.deleteIfExists(probe.toPath());
-            } catch (IOException ignored) {
+                Files.deleteIfExists(probe);
+            } catch (IOException | RuntimeException ignored) {
                 // best-effort probe cleanup
             }
         }

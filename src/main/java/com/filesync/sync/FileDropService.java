@@ -36,6 +36,11 @@ public class FileDropService {
     // transfer ran would otherwise wait for an unrelated trigger (next sync or next queue).
     private final Runnable sharedTextFlushCallback;
     private final AtomicBoolean transferInProgress = new AtomicBoolean(false);
+    // Platform inputs for the downloads-directory fallback chain. Instance fields so tests can
+    // exercise another platform's path without mutating JVM-wide system properties: os.name in
+    // particular is read and cached by JDK internals (e.g. the AWT font manager).
+    String osName = System.getProperty("os.name", "");
+    String homeDir = System.getProperty("user.home");
 
     public FileDropService(
             SyncProtocol protocol,
@@ -368,13 +373,13 @@ public class FileDropService {
             return downloadsDir;
         }
 
-        File homeDir = new File(System.getProperty("user.home"));
-        File explicitDownloads = resolveExplicitDownloads(homeDir);
+        File home = new File(homeDir);
+        File explicitDownloads = resolveExplicitDownloads(home);
         if (explicitDownloads != null) {
             return explicitDownloads;
         }
 
-        File xdgDownloads = getXdgDownloadsDirectory(homeDir);
+        File xdgDownloads = getXdgDownloadsDirectory(home);
         if (xdgDownloads != null) {
             return xdgDownloads;
         }
@@ -390,16 +395,15 @@ public class FileDropService {
             // Best effort fallback
         }
 
-        if (homeDir != null && homeDir.exists() && homeDir.isDirectory()) {
-            return homeDir;
+        if (home != null && home.exists() && home.isDirectory()) {
+            return home;
         }
 
         return null;
     }
 
     File getWindowsKnownDownloadsDirectory() {
-        String osName = System.getProperty("os.name", "").toLowerCase();
-        if (!osName.contains("win")) {
+        if (!osName.toLowerCase().contains("win")) {
             return null;
         }
 

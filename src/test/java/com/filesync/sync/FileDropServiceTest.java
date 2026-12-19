@@ -841,17 +841,9 @@ class FileDropServiceTest {
     @Test
     void getDownloadsDirectoryPrefersExplicitDownloadsFolder(@TempDir Path home) throws Exception {
         Path downloads = Files.createDirectories(home.resolve("Downloads"));
-        withLinuxHome(
-                home,
-                () -> {
-                    try {
-                        assertEquals(
-                                downloads.toFile().getCanonicalFile(),
-                                newPlainDropService().getDownloadsDirectory().getCanonicalFile());
-                    } catch (IOException e) {
-                        throw new AssertionError(e);
-                    }
-                });
+        assertEquals(
+                downloads.toFile().getCanonicalFile(),
+                newLinuxDropService(home).getDownloadsDirectory().getCanonicalFile());
     }
 
     @Test
@@ -862,33 +854,17 @@ class FileDropServiceTest {
                 config.resolve("user-dirs.dirs"),
                 "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/dl\"\n");
 
-        withLinuxHome(
-                home,
-                () -> {
-                    try {
-                        assertEquals(
-                                downloads.toFile().getCanonicalFile(),
-                                newPlainDropService().getDownloadsDirectory().getCanonicalFile());
-                    } catch (IOException e) {
-                        throw new AssertionError(e);
-                    }
-                });
+        assertEquals(
+                downloads.toFile().getCanonicalFile(),
+                newLinuxDropService(home).getDownloadsDirectory().getCanonicalFile());
     }
 
     @Test
-    void getDownloadsDirectoryFallsBackToHome(@TempDir Path home) {
-        withLinuxHome(
-                home,
-                () -> {
-                    try {
-                        assertEquals(
-                                home.toFile().getCanonicalFile(),
-                                newPlainDropService().getDownloadsDirectory().getCanonicalFile(),
-                                "no Downloads folder and no xdg config: the home directory wins");
-                    } catch (IOException e) {
-                        throw new AssertionError(e);
-                    }
-                });
+    void getDownloadsDirectoryFallsBackToHome(@TempDir Path home) throws Exception {
+        assertEquals(
+                home.toFile().getCanonicalFile(),
+                newLinuxDropService(home).getDownloadsDirectory().getCanonicalFile(),
+                "no Downloads folder and no xdg config: the home directory wins");
     }
 
     @Test
@@ -964,8 +940,7 @@ class FileDropServiceTest {
 
     @Test
     void getWindowsKnownDownloadsDirectoryReturnsNullOnNonWindows(@TempDir Path home) {
-        withLinuxHome(
-                home, () -> assertNull(newPlainDropService().getWindowsKnownDownloadsDirectory()));
+        assertNull(newLinuxDropService(home).getWindowsKnownDownloadsDirectory());
     }
 
     @Test
@@ -1076,25 +1051,18 @@ class FileDropServiceTest {
                 null);
     }
 
-    private static void withLinuxHome(Path home, Runnable body) {
-        String oldOs = System.getProperty("os.name");
-        String oldHome = System.getProperty("user.home");
-        try {
-            System.setProperty("os.name", "Linux");
-            System.setProperty("user.home", home.toString());
-            body.run();
-        } finally {
-            restoreProperty("os.name", oldOs);
-            restoreProperty("user.home", oldHome);
-        }
-    }
-
-    private static void restoreProperty(String key, String value) {
-        if (value == null) {
-            System.clearProperty(key);
-        } else {
-            System.setProperty(key, value);
-        }
+    /**
+     * A service that resolves downloads as if on Linux with {@code home} as the home directory.
+     * Uses the service's platform fields instead of mutating {@code os.name}/{@code user.home}:
+     * those JVM-wide properties are cached by JDK internals (the AWT font manager picks its
+     * platform implementation from {@code os.name} once), so flipping them here breaks every later
+     * Swing test on Windows.
+     */
+    private FileDropService newLinuxDropService(Path home) {
+        FileDropService service = newPlainDropService();
+        service.osName = "Linux";
+        service.homeDir = home.toString();
+        return service;
     }
 
     private static void setTransferInProgress(FileDropService service, boolean value)
