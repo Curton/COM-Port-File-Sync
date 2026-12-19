@@ -5,11 +5,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.filesync.config.SettingsManager;
 import com.filesync.serial.SerialPortManager;
 import com.filesync.sync.FileSyncManager;
+import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import javax.swing.JProgressBar;
 import javax.swing.JTextArea;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -28,18 +30,33 @@ class UiEdtBlockingTest {
                 new SyncController(
                         null,
                         components,
-                        null,
+                        new IdleSyncManager(),
                         new MainFrameState(),
                         new SettingsManager(true),
                         new LogController(new JTextArea()));
 
-        SwingUtilities.invokeAndWait(() -> controller.onFileProgress(3, 0, "a.txt"));
+        try {
+            SwingUtilities.invokeAndWait(() -> controller.onFileProgress(3, 0, "a.txt"));
 
-        JProgressBar bar = components.getProgressBar();
-        assertTrue(
-                bar.isIndeterminate(),
-                "an unknown total must show motion, not a percentage of zero");
-        assertTrue(bar.getValue() < 100, "the bar must not be slammed to 100%: " + bar.getValue());
+            JProgressBar bar = components.getProgressBar();
+            assertTrue(
+                    bar.isIndeterminate(),
+                    "an unknown total must show motion, not a percentage of zero");
+            assertTrue(
+                    bar.getValue() < 100,
+                    "the bar must not be slammed to 100%: " + bar.getValue());
+        } finally {
+            // onFileProgress arms the 15 s Ready revert; disarm it so it cannot fire on the
+            // shared event dispatch thread after the test has finished.
+            stopProgressResetTimer(controller);
+        }
+    }
+
+    private static void stopProgressResetTimer(SyncController controller) throws Exception {
+        Field field = SyncController.class.getDeclaredField("progressResetTimer");
+        field.setAccessible(true);
+        Timer timer = (Timer) field.get(controller);
+        SwingUtilities.invokeAndWait(timer::stop);
     }
 
     @Test
@@ -164,6 +181,36 @@ class UiEdtBlockingTest {
                 () -> {},
                 null,
                 new PortListComposer(com.filesync.plugin.LinkPluginRegistry.empty()));
+    }
+
+    /** Serial port stub: the idle manager never touches the link. */
+    private static final class SilentSerialPortManager extends SerialPortManager {
+        @Override
+        public boolean open(String portName) {
+            return true;
+        }
+
+        @Override
+        public void close() {
+            // Nothing to tear down.
+        }
+
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+    }
+
+    /** Manager stub for controller tests that never start a session: idle, link unused. */
+    private static final class IdleSyncManager extends FileSyncManager {
+        IdleSyncManager() {
+            super(new SilentSerialPortManager(), new SettingsManager(true));
+        }
+
+        @Override
+        public boolean isSyncing() {
+            return false;
+        }
     }
 
     /** Serial port whose {@code open} blocks until the test releases it. */
