@@ -332,10 +332,7 @@ public class CompressionUtil {
             while ((bytesRead = gzis.read(buffer)) != -1) {
                 totalWritten += bytesRead;
                 if (totalWritten > MAX_DECOMPRESSED_SIZE) {
-                    throw new IOException(
-                            "Decompressed data exceeds limit of "
-                                    + MAX_DECOMPRESSED_SIZE
-                                    + " bytes");
+                    throw decompressedSizeLimitExceeded();
                 }
                 baos.write(buffer, 0, bytesRead);
             }
@@ -347,8 +344,8 @@ public class CompressionUtil {
      * Decompress GZIP data, tolerating a stream truncated mid-transfer. Everything readable before
      * the truncation point is returned — an exact byte prefix of the original input, because
      * deflate decodes deterministically from the start. Used to salvage the partial content of an
-     * interrupted compressed transfer; unlike {@link #decompress(byte[])} no output-size cap is
-     * applied, since the caller is recovering data it already accepted from the wire.
+     * interrupted compressed transfer. Like {@link #decompress(byte[])}, rejects output exceeding
+     * {@link #MAX_DECOMPRESSED_SIZE} to prevent OOM on abnormal or crafted streams.
      *
      * @return the decompressed prefix (possibly empty when nothing readable was received)
      */
@@ -357,11 +354,18 @@ public class CompressionUtil {
             return compressedData;
         }
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        boolean limitExceeded = false;
         try (GZIPInputStream gzis =
                 new GZIPInputStream(new ByteArrayInputStream(compressedData), 8192)) {
             byte[] buffer = new byte[8192];
             int bytesRead;
+            long totalWritten = 0;
             while ((bytesRead = gzis.read(buffer)) != -1) {
+                totalWritten += bytesRead;
+                if (totalWritten > MAX_DECOMPRESSED_SIZE) {
+                    limitExceeded = true;
+                    break;
+                }
                 baos.write(buffer, 0, bytesRead);
             }
         } catch (IOException e) {
@@ -372,7 +376,15 @@ public class CompressionUtil {
                 throw e;
             }
         }
+        if (limitExceeded) {
+            throw decompressedSizeLimitExceeded();
+        }
         return baos.toByteArray();
+    }
+
+    private static IOException decompressedSizeLimitExceeded() {
+        return new IOException(
+                "Decompressed data exceeds limit of " + MAX_DECOMPRESSED_SIZE + " bytes");
     }
 
     /** Check if data is GZIP compressed by looking at magic number */

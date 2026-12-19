@@ -511,6 +511,38 @@ class CompressionUtilTest {
         assertEquals(0, CompressionUtil.decompressTruncated(new byte[0]).length);
     }
 
+    @Test
+    void decompressTruncatedRejectsOutputExceedingMaxDecompressedSize() throws IOException {
+        java.io.ByteArrayOutputStream raw = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gzos = new java.util.zip.GZIPOutputStream(raw)) {
+            byte[] zeros = new byte[64 * 1024];
+            long remaining = CompressionUtil.MAX_DECOMPRESSED_SIZE + 1L;
+            while (remaining > 0) {
+                int chunk = (int) Math.min(zeros.length, remaining);
+                gzos.write(zeros, 0, chunk);
+                remaining -= chunk;
+            }
+        }
+        byte[] compressed = raw.toByteArray();
+
+        IOException fullEx =
+                assertThrows(
+                        IOException.class, () -> CompressionUtil.decompressTruncated(compressed));
+        assertTrue(
+                fullEx.getMessage()
+                        .contains("exceeds limit of " + CompressionUtil.MAX_DECOMPRESSED_SIZE));
+
+        // Even a truncated stream that expands past the limit must be rejected.
+        byte[] truncated = Arrays.copyOf(compressed, compressed.length - 8);
+        IOException truncatedEx =
+                assertThrows(
+                        IOException.class, () -> CompressionUtil.decompressTruncated(truncated));
+        assertTrue(
+                truncatedEx
+                        .getMessage()
+                        .contains("exceeds limit of " + CompressionUtil.MAX_DECOMPRESSED_SIZE));
+    }
+
     private static byte[] repeatingBytes(int size) {
         byte[] data = new byte[size];
         for (int i = 0; i < size; i++) {
