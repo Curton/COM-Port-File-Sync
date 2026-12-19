@@ -162,21 +162,32 @@ public class SerialPortManager {
         outputStream = null;
         serialPort = null;
         try {
-            if (in != null) {
-                in.close();
+            try {
+                if (in != null) {
+                    in.close();
+                }
+            } catch (IOException e) {
+                e.printStackTrace();
             }
-            if (out != null) {
-                out.close();
+            try {
+                if (out != null) {
+                    out.close();
+                }
+            } catch (IOException e) {
+                e.printStackTrace();
             }
-            if (port != null && port.isOpen()) {
-                port.closePort();
+        } finally {
+            try {
+                if (port != null && port.isOpen()) {
+                    port.closePort();
+                }
+            } finally {
+                // Teardown is a session transition too: bump so loops from the closed session
+                // observe it. A later open() bumps again; both directions of the transition must be
+                // visible.
+                bumpSessionEpoch();
             }
-        } catch (IOException e) {
-            e.printStackTrace();
         }
-        // Teardown is a session transition too: bump so loops from the closed session observe
-        // it. A later open() bumps again; both directions of the transition must be visible.
-        bumpSessionEpoch();
     }
 
     /**

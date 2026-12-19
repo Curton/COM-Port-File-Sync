@@ -344,7 +344,10 @@ class BatchTransferSessionTest {
                 "A '..' inside a name is not a traversal and Windows-style relative paths must be accepted");
         assertEquals("A", Files.readString(new File(extractDir, "notes..txt").toPath()));
         assertEquals("B", Files.readString(new File(extractDir, "dir..name/data.txt").toPath()));
-        assertEquals("A", Files.readString(new File(extractDir, "sub\\nested\\file.txt").toPath()));
+        // The decoder normalizes the Windows-style separators to '/', so the nested file is
+        // extracted at sub/nested/file.txt on every platform (a backslash is an ordinary filename
+        // character on POSIX, where new File(..., "sub\\nested\\file.txt") would not find it).
+        assertEquals("A", Files.readString(new File(extractDir, "sub/nested/file.txt").toPath()));
     }
 
     @Test

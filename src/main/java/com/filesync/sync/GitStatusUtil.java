@@ -307,8 +307,12 @@ public final class GitStatusUtil {
      */
     static Set<String> relativizeToWorkingDir(
             Set<String> repoRootPaths, Path repoRoot, Path workingDir) {
-        Path root = repoRoot.toAbsolutePath().normalize();
-        Path work = workingDir.toAbsolutePath().normalize();
+        // Resolve symlinks before comparing: git reports the repository root with symlinks
+        // resolved (on macOS /var is a symlink to /private/var, so a temp dir under /var yields a
+        // root of /private/var/...), while the caller's working dir may keep the symlinked form.
+        // Comparing the unresolved paths would make startsWith fail and silently drop every path.
+        Path root = canonicalize(repoRoot);
+        Path work = canonicalize(workingDir);
         if (!work.startsWith(root)) {
             // Not inside the repository (should not happen: git resolves the repo by walking up
             // from the working dir). No git path can be inside it either.
@@ -326,6 +330,29 @@ public final class GitStatusUtil {
             }
         }
         return result;
+    }
+
+    /**
+     * Resolve {@code path} to its real path (following symlinks on the path and its existing
+     * ancestors); for a path that does not exist yet, the real path of the nearest existing
+     * ancestor is resolved and the remaining segments are re-appended. Falls back to the normalized
+     * absolute path when no ancestor can be resolved.
+     */
+    private static Path canonicalize(Path path) {
+        Path absolute = path.toAbsolutePath().normalize();
+        Path existing = absolute;
+        while (existing != null && !Files.exists(existing)) {
+            existing = existing.getParent();
+        }
+        if (existing == null) {
+            return absolute;
+        }
+        try {
+            Path real = existing.toRealPath();
+            return real.resolve(existing.relativize(absolute)).normalize();
+        } catch (IOException e) {
+            return absolute;
+        }
     }
 
     /**

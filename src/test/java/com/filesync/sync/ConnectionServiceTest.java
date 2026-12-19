@@ -330,8 +330,7 @@ class ConnectionServiceTest {
     void waitForConnectionReturnsTrueWhenConnectedAndLostDuringPollSleep() throws Exception {
         AtomicReference<Boolean> result = new AtomicReference<>();
         Thread waiter =
-                new Thread(
-                        () -> result.set(service.waitForConnection(60_000L)), "wait-race-test");
+                new Thread(() -> result.set(service.waitForConnection(60_000L)), "wait-race-test");
         waiter.start();
         Thread.sleep(150); // let the waiter enter its 500 ms poll sleep
         service.handleHeartbeat(); // peer connects, sync runs and completes

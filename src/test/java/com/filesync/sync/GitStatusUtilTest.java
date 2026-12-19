@@ -249,6 +249,31 @@ class GitStatusUtilTest {
     }
 
     @Test
+    void relativizeResolvesSymlinkedWorkingDirAgainstRealRepoRoot(@TempDir Path tempDir)
+            throws Exception {
+        // git rev-parse --show-toplevel reports the real path (on macOS /var -> /private/var),
+        // while the working dir may be supplied through a symlink. The paths must still match
+        // instead of silently returning an empty set.
+        Path realRepo = tempDir.toRealPath();
+        Path realSub = Files.createDirectories(realRepo.resolve("sub"));
+        Path link = tempDir.resolveSibling(tempDir.getFileName() + "-link");
+        try {
+            Files.createSymbolicLink(link, realRepo);
+        } catch (UnsupportedOperationException | IOException e) {
+            assumeTrue(false, "symbolic links are not supported here: " + e.getMessage());
+        }
+        try {
+            Set<String> in = Set.of("root.txt", "sub/a.txt");
+            assertEquals(
+                    Set.of("a.txt"),
+                    GitStatusUtil.relativizeToWorkingDir(in, realRepo, link.resolve("sub")));
+            assertTrue(Files.isDirectory(realSub));
+        } finally {
+            Files.deleteIfExists(link);
+        }
+    }
+
+    @Test
     void relativizeReturnsEmptyWhenWorkingDirOutsideRepoRoot(@TempDir Path tempDir) {
         Path other = tempDir.resolve("other");
         assertEquals(
@@ -307,12 +332,10 @@ class GitStatusUtilTest {
         // A directory named git.exe must be skipped, an existing but non-launchable file must
         // fail the attempt and let the loop continue, and the first launchable candidate wins.
         // Called directly (bypassing the plain-"git" attempt) so the probe is deterministic.
-        Path dirNamedGitExe = tempDir.resolve("Git\\cmd\\git.exe");
+        Path dirNamedGitExe = tempDir.resolve("Git").resolve("cmd").resolve("git.exe");
         Files.createDirectories(dirNamedGitExe);
-        Path badExe = tempDir.resolve("Broken\\cmd\\git.exe");
-        Files.createDirectories(badExe.getParent());
-        Files.writeString(badExe, "not a real executable");
-        makeExecutable(badExe);
+        Path badExe = tempDir.resolve("Broken").resolve("cmd").resolve("git.exe");
+        writeUnlaunchableExecutable(badExe);
         String exeName =
                 System.getProperty("os.name", "").toLowerCase().contains("win")
                         ? "java.exe"
@@ -338,7 +361,7 @@ class GitStatusUtilTest {
             throws Exception {
         // Only a directory (skipped, never attempted) and a missing path: no candidate is even
         // tried, so the plain "not found" message is thrown.
-        Path dirNamedGitExe = tempDir.resolve("Git\\cmd\\git.exe");
+        Path dirNamedGitExe = tempDir.resolve("Git").resolve("cmd").resolve("git.exe");
         Files.createDirectories(dirNamedGitExe);
         IOException ex =
                 assertThrows(
@@ -349,7 +372,10 @@ class GitStatusUtilTest {
                                         tempDir.toFile(),
                                         List.of(
                                                 dirNamedGitExe.toString(),
-                                                tempDir.resolve("nope\\cmd\\git.exe").toString())));
+                                                tempDir.resolve("nope")
+                                                        .resolve("cmd")
+                                                        .resolve("git.exe")
+                                                        .toString())));
         assertTrue(ex.getMessage().contains("executable not found"), ex.getMessage());
     }
 
@@ -358,10 +384,8 @@ class GitStatusUtilTest {
             throws Exception {
         // A candidate that exists but cannot launch (corrupt/unsupported binary) is attempted,
         // recorded as the last error, and reported with the OS error text for escalation.
-        Path badExe = tempDir.resolve("Broken\\cmd\\git.exe");
-        Files.createDirectories(badExe.getParent());
-        Files.writeString(badExe, "not a real executable");
-        makeExecutable(badExe);
+        Path badExe = tempDir.resolve("Broken").resolve("cmd").resolve("git.exe");
+        writeUnlaunchableExecutable(badExe);
         IOException ex =
                 assertThrows(
                         IOException.class,
@@ -372,6 +396,20 @@ class GitStatusUtilTest {
                                         List.of(badExe.toString())));
         assertTrue(ex.getMessage().contains("any known install location"), ex.getMessage());
         assertNotNull(ex.getCause());
+    }
+
+    /**
+     * Create a file that exists and is executable but fails to launch on every platform. A script
+     * whose shebang points to a non-existent interpreter makes POSIX exec fail with ENOENT, and
+     * Windows CreateProcess rejects the non-PE file. A plain text file without a shebang is not
+     * portable: POSIX shells fall back to /bin/sh on ENOEXEC and launch it successfully (exit code
+     * 127), so {@code ProcessBuilder.start()} would not throw.
+     */
+    private static void writeUnlaunchableExecutable(Path file) throws IOException {
+        Files.createDirectories(file.getParent());
+        Path missingInterpreter = file.getParent().resolve("no-such-interpreter");
+        Files.writeString(file, "#!" + missingInterpreter + "\n");
+        makeExecutable(file);
     }
 
     /** Make a file executable on POSIX filesystems; Windows needs no chmod for isExecutable. */
