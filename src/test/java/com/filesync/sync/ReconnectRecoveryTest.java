@@ -789,7 +789,10 @@ class ReconnectRecoveryTest {
                         10L,
                         false);
 
-        new Thread(() -> coordinator.startSyncWithPlan(longSyncPlan), "sync-boundary-test").start();
+        Thread worker =
+                new Thread(
+                        () -> coordinator.startSyncWithPlan(longSyncPlan), "sync-boundary-test");
+        worker.start();
 
         waitUntil(protocol::isSendFileStarted, Duration.ofSeconds(2));
         sharedTextService.queueSharedText("shared while syncing");
@@ -804,6 +807,10 @@ class ReconnectRecoveryTest {
                 protocol.wasSharedTextSentWhileSyncing(),
                 "Shared text should be sent before sync completes");
         waitUntil(syncCompleted::get, Duration.ofSeconds(2));
+        // SYNC_COMPLETE is posted before the worker's finally block flushes delivered state to
+        // disk; returning here would let @TempDir cleanup race that flush and fail on Windows.
+        worker.join(5_000);
+        assertFalse(worker.isAlive(), "the sync worker must finish its final flush before cleanup");
     }
 
     @Test
