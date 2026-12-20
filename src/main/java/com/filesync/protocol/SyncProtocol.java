@@ -684,7 +684,8 @@ public class SyncProtocol {
         }
         return param.replace(String.valueOf(ESCAPE_CHAR), String.valueOf(ESCAPE_CHAR) + ESCAPE_CHAR)
                 .replace(SEPARATOR, String.valueOf(ESCAPE_CHAR) + SEPARATOR_CHAR)
-                .replace("\n", " ")
+                .replace("\r", String.valueOf(ESCAPE_CHAR) + "r")
+                .replace("\n", String.valueOf(ESCAPE_CHAR) + "n")
                 .replace(
                         END_MARKER,
                         String.valueOf(ESCAPE_CHAR) + END_MARKER.charAt(0) + END_MARKER.charAt(1));
@@ -698,7 +699,16 @@ public class SyncProtocol {
         for (int i = 0; i < content.length(); i++) {
             char c = content.charAt(i);
             if (escaping) {
-                current.append(c);
+                // \r and \n are the escape sequences for carriage return / line feed so a
+                // parameter can never carry a raw line terminator onto the wire; every other
+                // escaped character (\\, \:, \]) stands for itself.
+                if (c == 'r') {
+                    current.append('\r');
+                } else if (c == 'n') {
+                    current.append('\n');
+                } else {
+                    current.append(c);
+                }
                 escaping = false;
                 continue;
             }

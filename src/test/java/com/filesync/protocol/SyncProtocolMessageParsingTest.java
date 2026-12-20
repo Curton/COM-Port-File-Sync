@@ -8,7 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.filesync.serial.SerialPortManager;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import org.junit.jupiter.api.Test;
 
 class SyncProtocolMessageParsingTest {
@@ -60,6 +62,48 @@ class SyncProtocolMessageParsingTest {
     }
 
     @Test
+    void controlCharacterParamsSurviveEscapingWithoutRawCrOrLfOnTheWire() throws IOException {
+        RecordingSerialPortManager serialPort = new RecordingSerialPortManager();
+        SyncProtocol protocol = new SyncProtocol(serialPort);
+        String[] values = {
+            "a\rb.txt",
+            "a\nb.txt",
+            "a\r\nb.txt",
+            "first\nsecond\r\nthird",
+            "back\\rslash\\nliteral",
+            "has\rcr [[SYNC:x]] 50%.txt",
+            "\\\r\n\\"
+        };
+        for (String value : values) {
+            protocol.sendCommand(SyncProtocol.CMD_FILE_DELETE, value);
+            String sent = serialPort.getLastSentLine();
+            assertNotNull(sent);
+            assertFalse(sent.contains("\r"), "wire line must not carry a raw CR: " + sent);
+            assertFalse(sent.contains("\n"), "wire line must not carry a raw LF: " + sent);
+            SyncProtocol.Message parsed = SyncProtocol.parseMessage(sent);
+            assertNotNull(parsed);
+            assertEquals(SyncProtocol.CMD_FILE_DELETE, parsed.getCommand());
+            assertEquals(value, parsed.getParam(0), "round-trip must preserve: " + value);
+        }
+    }
+
+    @Test
+    void controlCharacterParamSurvivesTheCommandReaderNotJustParseMessage() throws IOException {
+        // The command reader drops every raw CR byte, so a sender must never put one on the
+        // wire: loop the sent frame back through a port that serves the written line byte by
+        // byte to the receiving protocol's own reader.
+        LoopbackSerialPort serialPort = new LoopbackSerialPort();
+        SyncProtocol sender = new SyncProtocol(serialPort);
+        SyncProtocol receiver = new SyncProtocol(serialPort);
+        String path = "dir/has\rcr and\nnl [[SYNC:x]] \\ end.txt";
+        sender.sendCommand(SyncProtocol.CMD_FILE_DELETE, path);
+        SyncProtocol.Message received = receiver.receiveCommand(2000);
+        assertNotNull(received);
+        assertEquals(SyncProtocol.CMD_FILE_DELETE, received.getCommand());
+        assertEquals(path, received.getParam(0));
+    }
+
+    @Test
     void getParamAsIntAndLongThrowProtocolFieldParseExceptionForInvalidValue() {
         SyncProtocol.Message intMessage =
                 new SyncProtocol.Message("FILE_DATA", new String[] {"abc"});
@@ -89,6 +133,37 @@ class SyncProtocolMessageParsingTest {
 
         String getLastSentLine() {
             return lastSentLine;
+        }
+    }
+
+    /** A loopback port: whatever is written as a line is served back to the reader as bytes. */
+    private static class LoopbackSerialPort extends SerialPortManager {
+        private final ByteArrayOutputStream rx = new ByteArrayOutputStream();
+        private int readIndex = 0;
+
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+
+        @Override
+        public synchronized void writeLine(String line) {
+            byte[] bytes = (line + "\n").getBytes(StandardCharsets.UTF_8);
+            rx.write(bytes, 0, bytes.length);
+        }
+
+        @Override
+        public synchronized int available() {
+            return rx.size() - readIndex;
+        }
+
+        @Override
+        public synchronized int read() {
+            byte[] buffered = rx.toByteArray();
+            if (readIndex >= buffered.length) {
+                return -1;
+            }
+            return buffered[readIndex++] & 0xFF;
         }
     }
 

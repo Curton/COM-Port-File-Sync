@@ -200,6 +200,28 @@ class BoundaryDataAndPathE2ETest {
                 "投递 _ 管道 50% " + token + ".bin");
     }
 
+    /**
+     * Control characters (CR and LF) are legal POSIX file-name bytes and must survive every
+     * command-framed parameter - delete, delta, rename and drop - without the reader's CR
+     * stripping or line splitting mutating the path. The drop name is sanitized by the sender's
+     * existing rule collapsing whitespace runs (CR/LF included) to a single space. On
+     * filesystems that reject such names (Windows) the test is skipped, like the pipe case.
+     */
+    @Test
+    @Timeout(240)
+    void controlCharacterPathsCrossManifestDeltaRenameDeleteAndDrop() throws Exception {
+        Assumptions.assumeTrue(
+                canCreateControlCharacterName(root),
+                "filesystem does not allow CR/LF in file names");
+        exerciseSpecialPathLifecycle(
+                "目录\r回车",
+                "文件\n换行 50%.bin",
+                "归档 ]] [[SYNC 目录",
+                "已归档\r\n混合 ]] 名.bin",
+                "投递\r控制\n符.bin",
+                "投递 控制 符.bin");
+    }
+
     private void exerciseSpecialPathLifecycle(
             String sourceDir,
             String sourceName,
@@ -306,6 +328,28 @@ class BoundaryDataAndPathE2ETest {
             probe = new File(dir, "pipe-|-" + System.nanoTime()).toPath();
         } catch (InvalidPathException e) {
             // Windows rejects '|' in the path syntax itself, before any filesystem call.
+            return false;
+        }
+        try {
+            Files.write(probe, new byte[] {1});
+            return Files.isRegularFile(probe);
+        } catch (IOException | RuntimeException e) {
+            return false;
+        } finally {
+            try {
+                Files.deleteIfExists(probe);
+            } catch (IOException | RuntimeException ignored) {
+                // best-effort probe cleanup
+            }
+        }
+    }
+
+    private static boolean canCreateControlCharacterName(File dir) {
+        Path probe;
+        try {
+            probe = new File(dir, "cr\rnl\n-" + System.nanoTime()).toPath();
+        } catch (InvalidPathException e) {
+            // Windows rejects control characters in the path syntax itself.
             return false;
         }
         try {
