@@ -385,6 +385,9 @@ transfers), `ResumeDoubleInterruptionE2ETest` (second unplug during an append re
 invalidation of a salvaged prefix), `RoleConcurrencyE2ETest` (mid-transfer direction rejection,
 simultaneous switches and reconnect tie-breaker / epoch convergence),
 `PendingWriteSelectionE2ETest` (partial retry / skip of multiple locked writes),
+`StalePreviewPlanE2ETest` (sender-side preview-plan drift: a file edited after preview fails the
+receiver's md5 check, is withdrawn from the base and retransfers as a plain transfer next sync; a
+file deleted after preview fails the sync without touching the receiver, and the link stays usable),
 `ModeCombinationE2ETest` (Fast Mode + append/delta/rename/unhashed binary conflict, strict-mode
 RMDIR vs receiver `.filesyncignore`), `DeltaEdgeCaseSyncTest` (delta-encoder edge shapes,
 all-literal fallback, wrapped ring-window matches, large coalesced COPY runs), `MultiFileDeltaSyncTest`
