@@ -116,7 +116,7 @@ final class CliSession {
             }
             println("Connected; role: " + (manager.isSender() ? "Sender" : "Receiver"));
 
-            if (!awaitTrue(manager::isRoleNegotiated, ROLE_SETTLE_TIMEOUT_MS)) {
+            if (!awaitTrue(this::roleReadyForRun, ROLE_SETTLE_TIMEOUT_MS)) {
                 printErr("Role negotiation did not complete");
                 return CliMain.EXIT_FAILURE;
             }
@@ -136,6 +136,17 @@ final class CliSession {
         } finally {
             teardown();
         }
+    }
+
+    /**
+     * Whether the one-shot run may move past the role-settle gate: the role is negotiated, or the
+     * session outcome already settled. The latter covers the race where the entire session came and
+     * went during {@code waitForConnection}'s poll sleep: the connection loss reset the negotiated
+     * role before this thread re-checked it, yet the run's result (success or failure) is already
+     * decided and waiting in {@link #outcome}.
+     */
+    boolean roleReadyForRun() {
+        return manager.isRoleNegotiated() || outcome.isSettled();
     }
 
     private int runPreview() {

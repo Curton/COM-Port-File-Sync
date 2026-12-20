@@ -1,6 +1,7 @@
 package com.filesync.cli;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -128,6 +129,21 @@ class CliSessionInternalTest {
         CliSession session = session(spec("--timeout", "1"));
 
         assertEquals(CliMain.EXIT_FAILURE, (int) call(session, "awaitOutcome", new Class<?>[0]));
+    }
+
+    @Test
+    void roleGateReleasesWhenTheOutcomeSettledWhileTheConnectionWaitSlept() throws Exception {
+        CliSession session = session(spec());
+        setField(session, "manager", stubManager(CliSessionInternalTest::samplePlan));
+
+        assertFalse(session.roleReadyForRun(), "unsettled role and outcome must keep the gate");
+
+        // The peer connected, synced and hung up while waitForConnection's poll sleep ran: the
+        // connection loss reset the negotiated role, but the outcome is already SUCCESS and must
+        // release the gate so the run can report that result instead of "Role negotiation did
+        // not complete".
+        onEvent(session, new SyncEvent.SyncCompleteEvent());
+        assertTrue(session.roleReadyForRun(), "a settled outcome must release the role gate");
     }
 
     @Test
