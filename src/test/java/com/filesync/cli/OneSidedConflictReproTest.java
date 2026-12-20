@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -261,6 +262,7 @@ class OneSidedConflictReproTest {
     private static final class SyncOutcome {
         final List<String> senderErrors = new CopyOnWriteArrayList<>();
         final List<String> receiverErrors = new CopyOnWriteArrayList<>();
+        final AtomicBoolean senderSyncingAtComplete = new AtomicBoolean();
     }
 
     private SyncOutcome runSyncAndAwait(SyncPreviewPlan plan) throws Exception {
@@ -271,6 +273,10 @@ class OneSidedConflictReproTest {
         com.filesync.sync.SyncEventListener senderListener =
                 event -> {
                     if (event instanceof SyncCompleteEvent) {
+                        // The completion event is the listener's signal that the session is over:
+                        // the syncing gate must already be released (a listener may start the next
+                        // preview from it), not cleared later by the worker's cleanup.
+                        outcome.senderSyncingAtComplete.set(sender.isSyncing());
                         senderDone.countDown();
                     } else if (event instanceof ErrorEvent e) {
                         outcome.senderErrors.add(e.getMessage());
@@ -291,6 +297,9 @@ class OneSidedConflictReproTest {
             sender.initiateSync(plan);
             assertTrue(senderDone.await(30, TimeUnit.SECONDS), "sender did not finish sync");
             assertTrue(receiverDone.await(30, TimeUnit.SECONDS), "receiver did not finish sync");
+            assertFalse(
+                    outcome.senderSyncingAtComplete.get(),
+                    "SyncCompleteEvent must be posted after the syncing gate is released");
         } finally {
             sender.getEventBus().unregister(senderListener);
             receiver.getEventBus().unregister(receiverListener);

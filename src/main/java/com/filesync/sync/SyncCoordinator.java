@@ -1019,6 +1019,21 @@ public class SyncCoordinator {
     }
 
     /**
+     * Releases the syncing gate just before the completion event is dispatched, so a listener that
+     * reacts to {@code SyncCompleteEvent} (a UI starting the next preview, a test driver awaiting
+     * its latch) never observes the finished session as still syncing — the receiver's {@link
+     * #handleSyncComplete()} clears the flag before posting for the same reason. Only the
+     * still-active session releases it: a superseded worker must not clear a newer sync's gate.
+     * {@link #cleanupAfterWorker(SyncSession)} repeats the clear idempotently when the worker
+     * exits.
+     */
+    private void releaseSyncGateForCompletion(SyncSession session) {
+        if (activeSyncSession == session) {
+            syncing.set(false);
+        }
+    }
+
+    /**
      * Shared cleanup after a sync worker exits. Only the still-active session may reset the shared
      * transfer state: when this worker was superseded by a new sync, clearing
      * syncing/syncWorkerFuture/the xmodem gate here would tear down the state the new sync just
@@ -2364,8 +2379,8 @@ public class SyncCoordinator {
                 // still advanced the base — record them so a KEEP_REMOTE-only sync leaves both
                 // ends' stores consistent.
                 recordSenderBase(syncPlan, Set.of());
+                releaseSyncGateForCompletion(session);
                 eventBus.post(new SyncEvent.SyncCompleteEvent());
-                syncing.set(false);
                 onSyncIdle.run();
                 return;
             }
@@ -3027,6 +3042,7 @@ public class SyncCoordinator {
             }
             eventBus.post(new SyncEvent.LogEvent("Sync completed successfully"));
             eventBus.post(new SyncEvent.TransferCompleteEvent());
+            releaseSyncGateForCompletion(session);
             eventBus.post(new SyncEvent.SyncCompleteEvent());
         } catch (SyncCancelledException e) {
             // Cancellation was already posted by exitSyncIfCancelled(session); ensure the peer
