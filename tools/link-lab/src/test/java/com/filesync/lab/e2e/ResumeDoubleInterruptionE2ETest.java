@@ -75,8 +75,8 @@ class ResumeDoubleInterruptionE2ETest {
     }
 
     /**
-     * A 5.5 MiB new file is unplugged twice: once during the initial staged receive, once during the
-     * staged append that resumes it. Both salvages must keep a strict byte prefix on disk; the
+     * A 5.5 MiB new file is unplugged twice: once during the initial staged receive, once during
+     * the staged append that resumes it. Both salvages must keep a strict byte prefix on disk; the
      * third sync then completes the file through the append fast path with only the final missing
      * tail on the wire.
      */

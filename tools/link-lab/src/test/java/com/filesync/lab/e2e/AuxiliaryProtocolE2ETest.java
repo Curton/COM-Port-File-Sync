@@ -203,7 +203,8 @@ class AuxiliaryProtocolE2ETest {
                 sender.isConnected() && receiver.isConnected(),
                 "rejecting a traversal FILE_DELETE must keep the session alive");
         assertTrue(
-                receiver.logLines().stream().noneMatch(line -> line.contains("Communication error")),
+                receiver.logLines().stream()
+                        .noneMatch(line -> line.contains("Communication error")),
                 "a bad delete path must not surface as a link communication error");
 
         String absolutePath = absoluteVictim.getAbsolutePath();
@@ -368,8 +369,7 @@ class AuxiliaryProtocolE2ETest {
             Field protocolField = FileSyncManager.class.getDeclaredField("protocol");
             protocolField.setAccessible(true);
             SyncProtocol protocol = (SyncProtocol) protocolField.get(sender.manager());
-            Method beginXmodemSession =
-                    SyncProtocol.class.getDeclaredMethod("beginXmodemSession");
+            Method beginXmodemSession = SyncProtocol.class.getDeclaredMethod("beginXmodemSession");
             beginXmodemSession.setAccessible(true);
             Method endXmodemSession = SyncProtocol.class.getDeclaredMethod("endXmodemSession");
             endXmodemSession.setAccessible(true);

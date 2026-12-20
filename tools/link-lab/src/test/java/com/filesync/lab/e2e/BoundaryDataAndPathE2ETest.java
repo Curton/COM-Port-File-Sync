@@ -202,10 +202,10 @@ class BoundaryDataAndPathE2ETest {
 
     /**
      * Control characters (CR and LF) are legal POSIX file-name bytes and must survive every
-     * command-framed parameter - delete, delta, rename and drop - without the reader's CR
-     * stripping or line splitting mutating the path. The drop name is sanitized by the sender's
-     * existing rule collapsing whitespace runs (CR/LF included) to a single space. On
-     * filesystems that reject such names (Windows) the test is skipped, like the pipe case.
+     * command-framed parameter - delete, delta, rename and drop - without the reader's CR stripping
+     * or line splitting mutating the path. The drop name is sanitized by the sender's existing rule
+     * collapsing whitespace runs (CR/LF included) to a single space. On filesystems that reject
+     * such names (Windows) the test is skipped, like the pipe case.
      */
     @Test
     @Timeout(240)
