@@ -258,15 +258,19 @@ class DeltaSyncProtocolTest {
 
         // Feed heartbeats faster than maxIdleMs (300 ms) for longer than maxIdleMs total (~450 ms)
         // before sending DELTA_SIG_DATA, verifying that receiver heartbeats keep the wait alive.
+        // The 50 ms spacing leaves the idle bound a wide margin: at a third of the bound (150 ms)
+        // a loaded CI runner delaying one sleep or one read past 300 ms makes the wait time out on
+        // scheduling jitter rather than on the liveness property this test pins.
+        int heartbeatSpacingMs = 50;
         Thread feeder =
                 new Thread(
                         () -> {
                             try {
-                                Thread.sleep(150);
-                                serial.feedLine("[[SYNC:HEARTBEAT]]");
-                                Thread.sleep(150);
-                                serial.feedLine("[[SYNC:HEARTBEAT]]");
-                                Thread.sleep(150);
+                                for (int i = 0; i < 8; i++) {
+                                    Thread.sleep(heartbeatSpacingMs);
+                                    serial.feedLine("[[SYNC:HEARTBEAT]]");
+                                }
+                                Thread.sleep(heartbeatSpacingMs);
                                 serial.feedLine(
                                         "[[SYNC:DELTA_SIG_DATA:" + compressed.length + "]]");
                                 serial.feedBytes(

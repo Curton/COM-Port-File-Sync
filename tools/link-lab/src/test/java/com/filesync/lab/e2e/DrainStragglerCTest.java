@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -33,12 +34,15 @@ import org.junit.jupiter.api.Timeout;
  * the 'C' may be a live handshake retry whose re-send response is the only thing that recovers a
  * lost first block inside the receiver's handshake window).
  *
- * <p>The straggler is timed from the sender's own handshake read (see {@link TapPortManager}), not
- * from a receiver-side write: the drain pause starts when the sender reads the handshake 'C', so
- * anchoring the straggler to that instant keeps the mid-pause (35ms) and past-pause (140ms)
- * landings deterministic even when a loaded CI runner delays one end's startup by tens of
- * milliseconds. The link runs at 19200 baud, so the first 4096-byte block occupies the wire for
- * ~2.1s and a straggler past the pause lands deep inside a live block-ACK wait.
+ * <p>The straggler is timed from the sender's own progress (see {@link TapPortManager}), not from a
+ * receiver-side write: the mid-pause straggler (35ms) is anchored to the sender's handshake read —
+ * the instant the 50ms drain pause starts — and the past-pause straggler (140ms) to the sender's
+ * first data-block write. Anchoring the past-pause straggler to the write keeps it out of the
+ * pre-write stale drain no matter how long a loaded CI runner stalls the sender thread between the
+ * handshake read and the write (measured from the handshake read, a stall past 140ms let that drain
+ * sweep the straggler and the re-send never happened). The link runs at 19200 baud, so the first
+ * 4096-byte block occupies the wire for ~2.1s and a straggler past the pause lands deep inside a
+ * live block-ACK wait.
  */
 class DrainStragglerCTest {
 
@@ -51,8 +55,11 @@ class DrainStragglerCTest {
     /** Mid-band straggler: past the old 20ms quiet window, well inside the 50ms pause. */
     private static final int MID_PAUSE_STRAGGLER_MILLIS = 35;
 
-    /** Far past the 50ms pause, into the first block's ACK wait. */
-    private static final int PAST_PAUSE_STRAGGLER_MILLIS = 140;
+    /**
+     * Straggler released this long after the sender's first data-block write: far past the 50ms
+     * pause, into the first block's ACK wait (the block occupies the wire for ~2.1s).
+     */
+    private static final int AFTER_FIRST_BLOCK_WRITE_STRAGGLER_MILLIS = 140;
 
     @Test
     @Timeout(90)
@@ -71,9 +78,11 @@ class DrainStragglerCTest {
     @Test
     @Timeout(90)
     void aStragglerBeyondThePauseCostsExactlyOneToleratedResend() throws Exception {
-        // 140ms: far past the pause and into a live block ACK wait. The re-send is the duplicate
-        // block the receiver ACKs without saving - bounded, never the session.
-        Result result = runWithStraggler(PAST_PAUSE_STRAGGLER_MILLIS);
+        // 140ms after the sender's first block write: far past the pause and into a live block
+        // ACK wait. The re-send is the duplicate block the receiver ACKs without saving - bounded,
+        // never the session.
+        Result result =
+                runWithStragglerAfterFirstBlockWrite(AFTER_FIRST_BLOCK_WRITE_STRAGGLER_MILLIS);
         assertTrue(result.sent, "the session must complete: " + result);
         assertArrayEquals(result.payload, result.received, "the payload must arrive intact");
         assertEquals(
@@ -86,16 +95,16 @@ class DrainStragglerCTest {
     @Timeout(150)
     void adaptiveFastPathCostsOneResendThenReArmsTheConservativePause() throws Exception {
         // One connection, three sessions. A is the connection's first (conservative, clean) and
-        // arms the fast path; B pays the fast path's one-straggler price - the 35ms straggler now
-        // lands past the absent pause, at block 1's ACK position, and costs exactly one
-        // duplicate-block re-send while downgrading the connection; C runs conservative again and
-        // absorbs the same straggler in the pause. The fast path's exposure is thus bounded to a
-        // single straggler per connection.
+        // arms the fast path; B pays the fast path's one-straggler price - with the pause skipped,
+        // its straggler (released 35ms after the first block write) lands in block 1's ACK wait and
+        // costs exactly one duplicate-block re-send while downgrading the connection; C runs
+        // conservative again and absorbs the same 35ms straggler after the handshake read in the
+        // pause. The fast path's exposure is thus bounded to a single straggler per connection.
         Trace trace = new Trace(false, (File) null);
         WireModel model = new WireModel().baud(BAUD).latencyMillis(1).jitterMillis(1);
         DuplexLink link = new DuplexLink(trace, model);
-        TapPortManager senderPort = new TapPortManager(link.sideA(), -1);
-        TapPortManager receiverPort = new TapPortManager(link.sideB(), -1);
+        TapPortManager senderPort = new TapPortManager(link.sideA());
+        TapPortManager receiverPort = new TapPortManager(link.sideB());
         try {
             XModemTransfer sender = new XModemTransfer(senderPort);
             XModemTransfer receiver = new XModemTransfer(receiverPort);
@@ -131,7 +140,7 @@ class DrainStragglerCTest {
                     a.dataPackets,
                     "the connection's first session runs the conservative pause");
 
-            senderPort.setStragglerAfterMillis(MID_PAUSE_STRAGGLER_MILLIS);
+            senderPort.armStragglerAfterFirstBlockWrite(MID_PAUSE_STRAGGLER_MILLIS);
             Session b = runSession(sender, receiver, senderPort, 22);
             assertTrue(b.sent, "session B must complete: " + b);
             assertArrayEquals(b.payload, b.received, "session B's payload must arrive intact");
@@ -140,6 +149,7 @@ class DrainStragglerCTest {
                     b.dataPackets,
                     "the fast session's straggler must cost exactly one duplicate-block re-send");
 
+            senderPort.armStragglerAfterHandshakeRead(MID_PAUSE_STRAGGLER_MILLIS);
             Session c = runSession(sender, receiver, senderPort, 33);
             assertTrue(c.sent, "session C must complete: " + c);
             assertArrayEquals(c.payload, c.received, "session C's payload must arrive intact");
@@ -202,11 +212,24 @@ class DrainStragglerCTest {
     }
 
     private static Result runWithStraggler(int stragglerAfterMillis) throws Exception {
+        return runWithStraggler(
+                senderPort -> senderPort.armStragglerAfterHandshakeRead(stragglerAfterMillis));
+    }
+
+    private static Result runWithStragglerAfterFirstBlockWrite(int stragglerAfterMillis)
+            throws Exception {
+        return runWithStraggler(
+                senderPort -> senderPort.armStragglerAfterFirstBlockWrite(stragglerAfterMillis));
+    }
+
+    /** Runs one send/receive session with the sender-side straggler armed by {@code arm}. */
+    private static Result runWithStraggler(Consumer<TapPortManager> arm) throws Exception {
         Trace trace = new Trace(false, (File) null);
         WireModel model = new WireModel().baud(BAUD).latencyMillis(1).jitterMillis(1);
         DuplexLink link = new DuplexLink(trace, model);
-        TapPortManager senderPort = new TapPortManager(link.sideA(), stragglerAfterMillis);
-        TapPortManager receiverPort = new TapPortManager(link.sideB(), -1);
+        TapPortManager senderPort = new TapPortManager(link.sideA());
+        arm.accept(senderPort);
+        TapPortManager receiverPort = new TapPortManager(link.sideB());
         try {
             XModemTransfer sender = new XModemTransfer(senderPort);
             XModemTransfer receiver = new XModemTransfer(receiverPort);
@@ -246,43 +269,66 @@ class DrainStragglerCTest {
 
     /**
      * Delegating port manager. On the sender end it can arm a straggler handshake 'C' that becomes
-     * readable a fixed time after the sender read the real handshake 'C': the straggler is then
-     * present when the drain pause ends (inside the pause) or surfaces while the first block's ACK
-     * is awaited (past the pause). Timing from the sender's own read - instead of scheduling a
-     * receiver-side write on a wall clock - keeps the landing point independent of runner startup
-     * latency and thread-pool scheduling. The sender end also counts data-packet writes; epoch and
-     * open state delegate so the production session fencing keeps working through the wrapper.
+     * readable a fixed delay after a chosen anchor:
+     *
+     * <ul>
+     *   <li>after the sender read the real handshake 'C' — the straggler is present when the drain
+     *       pause ends (inside the pause), or surfaces while the first block's ACK is awaited;
+     *   <li>after the sender wrote its first data block — the straggler provably lands past the
+     *       pre-write stale drain and surfaces at block 1's ACK position, however long the runner
+     *       stalled the sender thread between the handshake read and the write.
+     * </ul>
+     *
+     * <p>Timing from the sender's own progress — instead of scheduling a receiver-side write on a
+     * wall clock — keeps the landing point independent of runner startup latency and thread-pool
+     * scheduling. The sender end also counts data-packet writes; epoch and open state delegate so
+     * the production session fencing keeps working through the wrapper.
      */
     private static final class TapPortManager extends SerialPortManager {
         private final SerialPortManager delegate;
-        private volatile long stragglerAfterNanos;
+
+        /** Nanoseconds after the anchor the straggler becomes readable; negative disables it. */
+        private volatile long stragglerDelayNanos = -1;
+
+        /** Whether the straggler delay is anchored to the first data-block write. */
+        private volatile boolean stragglerAnchoredToFirstWrite;
+
         private volatile boolean stragglerPending;
         private volatile boolean strayCReadable;
         private volatile boolean strayCDelivered;
         private volatile long handshakeReadAtNanos;
+        private volatile long firstBlockWriteAtNanos;
         private volatile int dataPackets;
 
-        private TapPortManager(SerialPortManager delegate, int stragglerAfterMillis) {
+        private TapPortManager(SerialPortManager delegate) {
             super(9600, 8, 1, 0);
             this.delegate = delegate;
-            setStragglerAfterMillis(stragglerAfterMillis);
             armForSession();
         }
 
-        /** Enables or disables the stray-'C' injection for the sessions still to come. */
-        void setStragglerAfterMillis(int stragglerAfterMillis) {
-            this.stragglerAfterNanos =
-                    stragglerAfterMillis < 0 ? -1 : stragglerAfterMillis * 1_000_000L;
+        /** Arms a straggler 'C' readable {@code millis} after the sender's handshake read. */
+        void armStragglerAfterHandshakeRead(int millis) {
+            stragglerAnchoredToFirstWrite = false;
+            stragglerDelayNanos = millis < 0 ? -1 : millis * 1_000_000L;
+            armForSession();
+        }
+
+        /** Arms a straggler 'C' readable {@code millis} after the first data-block write. */
+        void armStragglerAfterFirstBlockWrite(int millis) {
+            stragglerAnchoredToFirstWrite = true;
+            stragglerDelayNanos = millis < 0 ? -1 : millis * 1_000_000L;
+            armForSession();
         }
 
         /** Re-arms the per-session probes before the next send/receive session starts. */
         void beginSession() {
             handshakeReadAtNanos = 0L;
+            firstBlockWriteAtNanos = 0L;
             armForSession();
         }
 
         private void armForSession() {
-            stragglerPending = stragglerAfterNanos >= 0;
+            stragglerPending = stragglerDelayNanos >= 0;
             strayCReadable = false;
             strayCDelivered = false;
         }
@@ -336,16 +382,21 @@ class DrainStragglerCTest {
         public void write(byte[] data) throws IOException {
             delegate.write(data);
             if (data.length > 4) {
+                if (firstBlockWriteAtNanos == 0L) {
+                    firstBlockWriteAtNanos = System.nanoTime();
+                }
                 dataPackets++;
             }
         }
 
-        /** Makes the straggler readable once its delay after the handshake read has elapsed. */
+        /** Makes the straggler readable once its delay after the session's anchor has elapsed. */
         private void maybeDeliverStraggler() {
-            if (!stragglerPending
-                    || strayCDelivered
-                    || handshakeReadAtNanos == 0L
-                    || System.nanoTime() - handshakeReadAtNanos < stragglerAfterNanos) {
+            if (!stragglerPending || strayCDelivered) {
+                return;
+            }
+            long anchor =
+                    stragglerAnchoredToFirstWrite ? firstBlockWriteAtNanos : handshakeReadAtNanos;
+            if (anchor == 0L || System.nanoTime() - anchor < stragglerDelayNanos) {
                 return;
             }
             strayCDelivered = true;
