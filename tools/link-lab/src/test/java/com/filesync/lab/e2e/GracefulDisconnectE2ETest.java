@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.filesync.lab.Trace;
+import com.filesync.lab.link.TamperRule;
 import com.filesync.lab.link.WireModel;
 import com.filesync.lab.peer.RemotePeer;
 import com.filesync.lab.port.DuplexLink;
@@ -13,6 +14,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Random;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
@@ -21,10 +23,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 /**
- * Verifies graceful {@code disconnect(true)} ({@code CMD_DISCONNECT}) both while idle and
- * mid-transfer: the peer detects the disconnect immediately (without waiting for heartbeat
- * timeout), both sides reset their connection/role/sync state completely, and reconnecting allows
- * subsequent syncs to succeed.
+ * Verifies connection teardown on both ends. A graceful {@code disconnect(true)} ({@code
+ * CMD_DISCONNECT}) while idle or mid-transfer notifies the peer immediately (without waiting for
+ * heartbeat timeout); a silent peer that stops answering heartbeats is instead caught by the
+ * heartbeat watchdog. In every case both sides reset their connection/role/sync state completely
+ * and reconnecting allows subsequent syncs to succeed.
  */
 class GracefulDisconnectE2ETest {
 
@@ -37,6 +40,16 @@ class GracefulDisconnectE2ETest {
      * rather than waiting for heartbeats to expire.
      */
     private static final long GRACEFUL_DETECT_BOUND_MS = 5_000;
+
+    /**
+     * The heartbeat watchdog fires 15s after the last frame received (checked every 1s), and the
+     * last frame can be at most one ~5s heartbeat interval old when the rules take effect, so a
+     * genuine timeout cannot land much below ~10s. 8s leaves margin while still failing a link
+     * dropped for any other reason.
+     */
+    private static final long HEARTBEAT_TIMEOUT_FLOOR_MS = 8_000;
+
+    private static final String NO_HEARTBEAT_LOG = "Connection lost - no heartbeat response";
 
     private Trace trace;
     private File root;
@@ -203,7 +216,101 @@ class GracefulDisconnectE2ETest {
         awaitSyncIdle();
     }
 
+    /**
+     * The counterpart to the graceful cases above: the peer stops answering without closing the
+     * link (a frozen process or one-way radio silence). The wire stays plugged in and both ports
+     * stay open, but every HEARTBEAT and HEARTBEAT_ACK is dropped in both directions, so the only
+     * way to notice is {@code ConnectionService.heartbeatTick()} crossing HEARTBEAT_TIMEOUT_MS.
+     * Both ends must declare the link lost with the heartbeat-timeout verdict, run the same full
+     * state reset, and sync normally again after re-plugging and restarting.
+     */
+    @Test
+    @Timeout(240)
+    void silentPeerWithoutHeartbeatsTimesOutResetsStateAndAllowsReconnectAndSync()
+            throws Exception {
+        connectPair(IDLE_BAUD);
+
+        // Rules are added "toward the app": on `app` that is its outbound channel (app -> peer),
+        // on `peer` it is its outbound channel (peer -> app). Installing both on each end leaves
+        // neither direction able to carry a heartbeat.
+        silenceHeartbeats(app);
+        silenceHeartbeats(peer);
+
+        long silenceStart = System.currentTimeMillis();
+        // Silence is not an immediate failure: a moment after the rules take effect both ends
+        // still believe the link is up because nothing has been lost except heartbeat traffic.
+        sleep(1_500);
+        assertTrue(
+                app.isConnected() && peer.isConnected(),
+                "silencing heartbeats must not drop the link immediately: app="
+                        + app.state()
+                        + " peer="
+                        + peer.state());
+
+        await(
+                "both sides declare the link lost after the heartbeat timeout",
+                () ->
+                        !app.isConnected()
+                                && !app.isRunning()
+                                && !peer.isConnected()
+                                && !peer.isRunning(),
+                30_000);
+        long elapsedMs = System.currentTimeMillis() - silenceStart;
+
+        // The verdict must come from the heartbeat watchdog, not from a wire error or a manual
+        // disconnect, and both ends must have completely reset session state.
+        for (RemotePeer side : List.of(app, peer)) {
+            assertTrue(
+                    side.logLines().stream().anyMatch(line -> line.contains(NO_HEARTBEAT_LOG)),
+                    "log must report the heartbeat-timeout teardown: " + side.logLines());
+            assertFalse(
+                    side.manager().wasManuallyDisconnected(),
+                    "heartbeat timeout must not be recorded as a manual disconnect");
+            assertStateFullyReset(side);
+        }
+        assertTrue(
+                elapsedMs >= HEARTBEAT_TIMEOUT_FLOOR_MS,
+                "link was declared lost too early to be the ~15s heartbeat timeout: "
+                        + elapsedMs
+                        + "ms");
+        assertTrue(
+                elapsedMs < 30_000,
+                "heartbeat timeout took longer than expected: " + elapsedMs + "ms");
+
+        // Reconnect on fresh conduits: the tamper rules lived on the old wire channels, so
+        // heartbeats flow again and the pair must come back healthy.
+        link.replug();
+        app.restart();
+        peer.restart();
+        await(
+                "reconnected and roles re-negotiated after heartbeat timeout",
+                () ->
+                        app.isConnected()
+                                && peer.isConnected()
+                                && app.isRoleNegotiated()
+                                && peer.isRoleNegotiated(),
+                AWAIT_MS);
+
+        RemotePeer newSender = sender();
+        RemotePeer newReceiver = receiver();
+        byte[] payload = "synced after heartbeat timeout\n".getBytes(StandardCharsets.UTF_8);
+        writeFile(newSender.workspace(), "after-heartbeat-timeout.txt", payload);
+        newSender.sync();
+        awaitFileContent(newReceiver.workspace(), "after-heartbeat-timeout.txt", payload);
+        awaitSyncIdle();
+    }
+
     // ------------------------------------------------------------------------------ helpers
+
+    /**
+     * Drops every HEARTBEAT and HEARTBEAT_ACK frame leaving {@code side}, turning the link silent
+     * in the direction the side transmits on while leaving the wire plugged in.
+     */
+    private static void silenceHeartbeats(RemotePeer side) {
+        side.addTamperRule(new TamperRule("HEARTBEAT", 0, TamperRule.Action.DROP, 0, null), true);
+        side.addTamperRule(
+                new TamperRule("HEARTBEAT_ACK", 0, TamperRule.Action.DROP, 0, null), true);
+    }
 
     private static void assertStateFullyReset(RemotePeer side) {
         assertFalse(side.isConnected(), "side must not report connected: " + side.state());
