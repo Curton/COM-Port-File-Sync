@@ -2452,14 +2452,13 @@ public class SyncProtocol {
     }
 
     /**
-     * Send a direction-change notification: this side's role plus the role epoch it belongs to.
-     * The epoch is the shared logical version of the agreed role state (see {@code
+     * Send a direction-change notification: this side's role plus the role epoch it belongs to. The
+     * epoch is the shared logical version of the agreed role state (see {@code
      * RoleNegotiationService}); a receiver ignores an announcement whose epoch is older than the
      * role state it already holds, so a late announcement cannot revert a newer role.
      */
     public void sendDirectionChange(boolean isSender, long roleEpoch) throws IOException {
-        sendCommand(
-                CMD_DIRECTION_CHANGE, String.valueOf(isSender), String.valueOf(roleEpoch));
+        sendCommand(CMD_DIRECTION_CHANGE, String.valueOf(isSender), String.valueOf(roleEpoch));
     }
 
     /** Send acknowledgment */
@@ -2817,7 +2816,8 @@ public class SyncProtocol {
      * epoch lets a side that still carries a higher version from an earlier session converge: the
      * settled state takes {@code max(local, remote) + 1} on both ends.
      */
-    public void sendRoleNegotiate(long priority, long tieBreaker, long roleEpoch) throws IOException {
+    public void sendRoleNegotiate(long priority, long tieBreaker, long roleEpoch)
+            throws IOException {
         sendCommand(
                 CMD_ROLE_NEGOTIATE,
                 String.valueOf(priority),

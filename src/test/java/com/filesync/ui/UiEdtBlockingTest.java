@@ -43,8 +43,7 @@ class UiEdtBlockingTest {
                     bar.isIndeterminate(),
                     "an unknown total must show motion, not a percentage of zero");
             assertTrue(
-                    bar.getValue() < 100,
-                    "the bar must not be slammed to 100%: " + bar.getValue());
+                    bar.getValue() < 100, "the bar must not be slammed to 100%: " + bar.getValue());
         } finally {
             // onFileProgress arms the 15 s Ready revert; disarm it so it cannot fire on the
             // shared event dispatch thread after the test has finished.

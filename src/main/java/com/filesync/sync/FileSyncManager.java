@@ -1325,8 +1325,8 @@ public class FileSyncManager {
     /**
      * Parses an optional role-epoch frame parameter (the third ROLE_NEGOTIATE parameter or the
      * second DIRECTION_CHANGE one). Absent, empty or unparseable values fall back to {@link
-     * RoleNegotiationService#UNVERSIONED_EPOCH}, which keeps the pre-epoch unconditional
-     * behaviour instead of dropping the announcement.
+     * RoleNegotiationService#UNVERSIONED_EPOCH}, which keeps the pre-epoch unconditional behaviour
+     * instead of dropping the announcement.
      */
     private static long parseOptionalRoleEpoch(String rawEpoch) {
         if (rawEpoch == null || rawEpoch.isBlank()) {
@@ -1510,9 +1510,7 @@ public class FileSyncManager {
                 long remotePriority = msg.getParamAsLong(0);
                 long remoteTieBreaker = msg.getParamAsLong(1);
                 roleNegotiationService.handleRoleNegotiate(
-                        remotePriority,
-                        remoteTieBreaker,
-                        parseOptionalRoleEpoch(msg.getParam(2)));
+                        remotePriority, remoteTieBreaker, parseOptionalRoleEpoch(msg.getParam(2)));
             }
             case SyncProtocol.CMD_FILE_DELETE -> syncCoordinator.handleFileDelete(msg.getParam(0));
             case SyncProtocol.CMD_FILE_RENAME -> syncCoordinator.handleFileRename(msg);
