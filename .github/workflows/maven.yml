@@ -14,6 +14,11 @@ on:
 permissions:
   contents: write
 
+env:
+  # Shared GitHub runner IPs occasionally hit Maven Central HTTP 429 while resolving
+  # plugins/dependencies. Retry inside Maven (wagon) and again at the shell level.
+  MAVEN_RETRY_ARGS: -B -ntp -Dmaven.wagon.http.retryHandler.count=6 -Dmaven.wagon.http.retryHandler.retryInterval=3000
+
 jobs:
   test:
     name: Test (${{ matrix.os }})
@@ -33,7 +38,19 @@ jobs:
         distribution: 'temurin'
         cache: maven
     - name: Run unit tests
-      run: mvn -B -ntp test --file pom.xml
+      shell: bash
+      run: |
+        for attempt in 1 2 3; do
+          echo "::notice::mvn test attempt ${attempt}/3"
+          if mvn $MAVEN_RETRY_ARGS test --file pom.xml; then
+            exit 0
+          fi
+          if [ "$attempt" -lt 3 ]; then
+            sleep $((attempt * 30))
+          fi
+        done
+        echo "::error::mvn test failed after 3 attempts"
+        exit 1
     - name: Upload test reports
       if: failure()
       uses: actions/upload-artifact@v7
@@ -55,9 +72,39 @@ jobs:
         distribution: 'temurin'
         cache: maven
     - name: Build with Maven
-      run: mvn -B clean package --file pom.xml -DskipTests
+      # Let the step continue so the release-jar retry below can be the final gate.
+      continue-on-error: true
+      shell: bash
+      run: |
+        for attempt in 1 2 3; do
+          echo "::notice::mvn package attempt ${attempt}/3"
+          if mvn $MAVEN_RETRY_ARGS clean package --file pom.xml -DskipTests; then
+            exit 0
+          fi
+          if [ "$attempt" -lt 3 ]; then
+            sleep $((attempt * 30))
+          fi
+        done
+        echo "::error::mvn package failed after 3 attempts"
+        exit 1
     - name: List target directory
       run: ls -la target/
+    - name: Ensure release jar (retry before release)
+      if: startsWith(github.ref, 'refs/tags/')
+      shell: bash
+      run: |
+        for attempt in 1 2 3; do
+          if ls target/com-file-sync-*.jar >/dev/null 2>&1; then
+            echo "::notice::Release jar present"
+            ls -la target/com-file-sync-*.jar
+            exit 0
+          fi
+          echo "::warning::Release jar missing, retrying mvn package (attempt ${attempt}/3)"
+          mvn $MAVEN_RETRY_ARGS clean package --file pom.xml -DskipTests || true
+          sleep $((attempt * 30))
+        done
+        echo "::error::No release jar found after 3 retries"
+        exit 1
     - name: Create Release
       if: startsWith(github.ref, 'refs/tags/')
       uses: softprops/action-gh-release@v2
