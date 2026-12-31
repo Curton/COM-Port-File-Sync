@@ -701,6 +701,7 @@ public class FileSyncManager {
                 protocol.sendLogData(Base64.getEncoder().encodeToString(logBytes));
             }
         } catch (IOException e) {
+            notePeerCancelledXmodem(e);
             eventBus.post(new SyncEvent.LogEvent("Failed to send log: " + e.getMessage()));
             // A failed XMODEM log send disabled the sync controls via its progress events;
             // this handler only posts a LogEvent, so refresh the controls here.
@@ -1138,6 +1139,20 @@ public class FileSyncManager {
     }
 
     /**
+     * Marks a peer-cancelled XMODEM send handled inside a listener handler so the trailing
+     * control-plane CMD_CANCEL that comes with the CAN pair is absorbed by the suppressed branch of
+     * the CMD_CANCEL case. That branch only logs; the full "remote cancelled sync" reset calls
+     * {@link SyncProtocol#clearInputBuffer()}, and a requester that cancels a preview content fetch
+     * may already have pipelined its next request behind the cancel — the clear would swallow it
+     * and the follow-up fetch would time out.
+     */
+    private void notePeerCancelledXmodem(IOException e) {
+        if (e instanceof TransferCancelledException) {
+            lastTransferCancelAtMillis = System.currentTimeMillis();
+        }
+    }
+
+    /**
      * Result of matching one received frame against a fetch's expected answer. {@code matched}
      * distinguishes "this frame answers the request; stop waiting" (even when {@code value} is
      * null) from "frame not ours; keep waiting" — the two null cases must not be conflated.
@@ -1419,6 +1434,7 @@ public class FileSyncManager {
                                         relativePath, wireData, compressed);
                             }
                         } catch (IOException e) {
+                            notePeerCancelledXmodem(e);
                             eventBus.post(
                                     new SyncEvent.LogEvent(
                                             "Failed to send file content: " + e.getMessage()));

@@ -590,6 +590,97 @@ class FileSyncManagerTest {
         }
     }
 
+    /**
+     * Regression: a peer cancel that aborts a content XMODEM send arrives as the CAN pair followed
+     * by a control-plane CMD_CANCEL. The handler catches the cancel as a TransferCancelledException,
+     * and the trailing CMD_CANCEL must then be absorbed by the cancel-suppression branch — not run
+     * the full "remote cancelled sync" reset, whose clearInputBuffer() swallows a follow-up content
+     * request the requester pipelined right behind the cancel (observed on a slow CI runner after
+     * cancelling a large preview fetch and immediately fetching a small file).
+     */
+    @Test
+    void peerCancelledContentXmodem_absorbsTheTrailingCancelWithoutClearingPipelinedRequests()
+            throws Exception {
+        File folder = tempDir.resolve("content-cancel-followup").toFile();
+        folder.mkdirs();
+        byte[] bigContent = incompressibleBytes(64 * 1024 + 1);
+        Files.write(new File(folder, "big.bin").toPath(), bigContent);
+        byte[] smallContent = "follow-up content\n".getBytes(StandardCharsets.UTF_8);
+        Files.write(new File(folder, "small.txt").toPath(), smallContent);
+
+        ScriptedSerialPortManager serial = new ScriptedSerialPortManager();
+        FileSyncManager fsm = new FileSyncManager(serial, new SettingsManager(true));
+        fsm.setSyncFolder(folder);
+        List<SyncEvent> events = new CopyOnWriteArrayList<>();
+        fsm.getEventBus().register(events::add);
+        try {
+            fsm.startListening("TEST");
+
+            serial.feedLine(
+                    "[[SYNC:FILE_CONTENT_REQ:"
+                            + SyncProtocol.encodePathForProtocol("big.bin")
+                            + "]]");
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(line -> line.contains("FILE_CONTENT_XFER")),
+                    Duration.ofSeconds(5));
+
+            // The peer ACKs the announcement, offers classic CRC mode ('C'), then cancels the
+            // transfer with the CAN pair.
+            serial.feedLine("[[SYNC:ACK]]");
+            serial.feedBytes(new byte[] {XModemTransfer.C, XModemTransfer.CAN, XModemTransfer.CAN});
+            waitUntil(
+                    () ->
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof SyncEvent.LogEvent le
+                                                            && le.getMessage()
+                                                                    .contains(
+                                                                            "Failed to send file content")),
+                    Duration.ofSeconds(5));
+
+            int clearsBeforeCancel = serial.getClearCalls();
+            // The peer's control-plane cancel arrives together with its next pipelined request.
+            serial.feedLine("[[SYNC:CANCEL]]");
+            serial.feedLine(
+                    "[[SYNC:FILE_CONTENT_REQ:"
+                            + SyncProtocol.encodePathForProtocol("small.txt")
+                            + "]]");
+            waitUntil(
+                    () ->
+                            serial.getWrittenLines().stream()
+                                    .anyMatch(line -> line.contains("FILE_CONTENT_DATA")),
+                    Duration.ofSeconds(5));
+
+            assertEquals(
+                    clearsBeforeCancel,
+                    serial.getClearCalls(),
+                    "the trailing CMD_CANCEL after a peer-cancelled XMODEM send must be absorbed,"
+                            + " not run the input-clearing reset that swallows pipelined"
+                            + " requests");
+            assertTrue(
+                    events.stream()
+                            .anyMatch(
+                                    e ->
+                                            e instanceof SyncEvent.LogEvent le
+                                                    && le.getMessage()
+                                                            .equals("Remote cancelled transfer")),
+                    "The trailing cancel should take the suppressed branch, got: " + events);
+            assertFalse(
+                    events.stream()
+                            .anyMatch(
+                                    e ->
+                                            e instanceof SyncEvent.LogEvent le
+                                                    && le.getMessage()
+                                                            .contains("Remote cancelled sync")),
+                    "The trailing cancel must not trigger the remote-cancelled reset: " + events);
+        } finally {
+            stopQuietly(fsm);
+        }
+    }
+
     @Test
     void fetchRemoteFileContent_xmodemXferResponse_parsesSizeFromFirstParamAndReceivesBytes()
             throws Exception {
