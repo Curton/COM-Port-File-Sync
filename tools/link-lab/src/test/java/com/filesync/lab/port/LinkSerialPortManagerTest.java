@@ -32,6 +32,7 @@ class LinkSerialPortManagerTest {
         private final ByteArrayOutputStream outbound = new ByteArrayOutputStream();
         private byte[] inbound = new byte[0];
         private int cursor;
+        private boolean held;
 
         @Override
         public synchronized void write(int b) {
@@ -46,6 +47,20 @@ class LinkSerialPortManagerTest {
         synchronized void load(String data) {
             inbound = data.getBytes(StandardCharsets.ISO_8859_1);
             cursor = 0;
+        }
+
+        /**
+         * Holds loaded bytes back from the wire until {@link #release()}. Without the gate the
+         * pump thread can feed the schedule before the test starts its clock, so the pacing anchor
+         * ends up earlier than the measured interval and the elapsed time reads short on a busy
+         * runner.
+         */
+        synchronized void hold() {
+            held = true;
+        }
+
+        synchronized void release() {
+            held = false;
         }
 
         synchronized int outboundSize() {
@@ -68,7 +83,7 @@ class LinkSerialPortManagerTest {
                 @Override
                 public int read(byte[] b, int off, int len) {
                     synchronized (FakeDevice.this) {
-                        if (cursor >= inbound.length) {
+                        if (held || cursor >= inbound.length) {
                             return 0;
                         }
                         int n = Math.min(len, inbound.length - cursor);
@@ -196,6 +211,7 @@ class LinkSerialPortManagerTest {
         for (int i = 0; i < data.length; i++) {
             data[i] = (byte) (i * 31);
         }
+        device.hold();
         device.load(new String(data, StandardCharsets.ISO_8859_1));
         LinkSerialPortManager port =
                 new LinkSerialPortManager(
@@ -209,6 +225,7 @@ class LinkSerialPortManagerTest {
                         "TEST");
 
         long started = System.nanoTime();
+        device.release();
         byte[] read = port.readExact(data.length, 20_000);
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
         port.close();

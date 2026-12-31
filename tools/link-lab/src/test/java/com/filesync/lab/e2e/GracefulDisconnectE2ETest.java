@@ -113,10 +113,10 @@ class GracefulDisconnectE2ETest {
         assertTrue(
                 initiator.manager().wasManuallyDisconnected(),
                 "initiator must record manual disconnect");
-        assertTrue(
-                remote.logLines().stream()
-                        .anyMatch(line -> line.contains("Connection closed by remote")),
-                "peer log must confirm CMD_DISCONNECT teardown: " + remote.logLines());
+        awaitLogLine(
+                remote,
+                "Connection closed by remote",
+                "peer log must confirm CMD_DISCONNECT teardown");
 
         // Reconnect on fresh conduits and verify normal sync works.
         link.replug();
@@ -260,9 +260,9 @@ class GracefulDisconnectE2ETest {
         // The verdict must come from the heartbeat watchdog, not from a wire error or a manual
         // disconnect, and both ends must have completely reset session state.
         for (RemotePeer side : List.of(app, peer)) {
-            assertTrue(
-                    side.logLines().stream().anyMatch(line -> line.contains(NO_HEARTBEAT_LOG)),
-                    "log must report the heartbeat-timeout teardown: " + side.logLines());
+            // The teardown clears connected/running before markLost posts the log event, so the
+            // list above can be observed a moment before the verdict line lands.
+            awaitLogLine(side, NO_HEARTBEAT_LOG, "log must report the heartbeat-timeout teardown");
             assertFalse(
                     side.manager().wasManuallyDisconnected(),
                     "heartbeat timeout must not be recorded as a manual disconnect");
@@ -319,6 +319,21 @@ class GracefulDisconnectE2ETest {
         assertFalse(side.isSyncing(), "side must clear syncing: " + side.state());
         assertFalse(
                 side.manager().isTransferBusy(), "side must clear transferBusy: " + side.state());
+    }
+
+    /**
+     * Waits for a verdict line to land in the peer's log. Teardown callbacks run before the log
+     * event is posted, so state-based awaits can return while the log line is still in flight.
+     */
+    private static void awaitLogLine(RemotePeer side, String needle, String description) {
+        try {
+            await(
+                    description,
+                    () -> side.logLines().stream().anyMatch(line -> line.contains(needle)),
+                    5_000);
+        } catch (AssertionError timeout) {
+            throw new AssertionError(description + ": " + side.logLines(), timeout);
+        }
     }
 
     private RemotePeer sender() {
