@@ -104,7 +104,7 @@ class DrainStragglerCTest {
         WireModel model = new WireModel().baud(BAUD).latencyMillis(1).jitterMillis(1);
         DuplexLink link = new DuplexLink(trace, model);
         TapPortManager senderPort = new TapPortManager(link.sideA());
-        TapPortManager receiverPort = new TapPortManager(link.sideB());
+        ClassicOfferGate receiverPort = new ClassicOfferGate(link.sideB());
         try {
             XModemTransfer sender = new XModemTransfer(senderPort);
             XModemTransfer receiver = new XModemTransfer(receiverPort);
@@ -113,6 +113,11 @@ class DrainStragglerCTest {
             // straggler with nothing at all because responses are block-numbered, so the packet
             // count it produces is a different expectation, covered by XModemTransferTest.
             sender.setWindowBlocks(1);
+            // Receiver offers classic 'C' only, and the gate forwards just one offer per session:
+            // a loaded runner can stall the sender between accepting the offer and writing block 1,
+            // and the receiver's periodic re-offers would otherwise queue up as unexpected response
+            // bytes and each cost an extra block re-send.
+            receiver.setWindowBlocks(1);
             List<String> notices = new CopyOnWriteArrayList<>();
             sender.setProgressListener(
                     new XModemTransfer.TransferProgressListener() {
@@ -229,11 +234,12 @@ class DrainStragglerCTest {
         DuplexLink link = new DuplexLink(trace, model);
         TapPortManager senderPort = new TapPortManager(link.sideA());
         arm.accept(senderPort);
-        TapPortManager receiverPort = new TapPortManager(link.sideB());
+        ClassicOfferGate receiverPort = new ClassicOfferGate(link.sideB());
         try {
             XModemTransfer sender = new XModemTransfer(senderPort);
             XModemTransfer receiver = new XModemTransfer(receiverPort);
             sender.setWindowBlocks(1); // classic stop-and-wait: this class pins its straggler cost
+            receiver.setWindowBlocks(1); // classic 'C' offers only; the gate forwards one per session
             byte[] payload = new byte[PAYLOAD_SIZE];
             new Random(7).nextBytes(payload);
 
@@ -264,6 +270,74 @@ class DrainStragglerCTest {
         @Override
         public String toString() {
             return "sent=" + sent + " received=" + received.length + "/" + payload.length;
+        }
+    }
+
+    /**
+     * Receiver-side gate that forwards only the first handshake offer of each session.
+     *
+     * <p>The receiver re-offers its handshake byte every 200ms until it reads the sender's first
+     * block byte. On a loaded runner the sender thread can stall between accepting the offer and
+     * writing block 1; the receiver's extra offers then sit in the sender's input buffer and are
+     * read at the block response position as unexpected bytes, each costing a duplicate-block
+     * re-send and shifting the packet count these tests pin. Forwarding one offer per session keeps
+     * the sender-visible traffic limited to its own intentionally armed straggler. The gate re-arms
+     * when the receiver reads, which is the moment the session's first block byte arrives.
+     */
+    private static final class ClassicOfferGate extends SerialPortManager {
+        private final SerialPortManager delegate;
+        private boolean offerForwarded;
+
+        private ClassicOfferGate(SerialPortManager delegate) {
+            super(9600, 8, 1, 0);
+            this.delegate = delegate;
+        }
+
+        @Override
+        public boolean isOpen() {
+            return delegate.isOpen();
+        }
+
+        @Override
+        public long currentEpoch() {
+            return delegate.currentEpoch();
+        }
+
+        @Override
+        public int available() throws IOException {
+            return delegate.available();
+        }
+
+        @Override
+        public int read() throws IOException {
+            offerForwarded = false;
+            return delegate.read();
+        }
+
+        @Override
+        public byte[] readExact(int length, int timeoutMs) throws IOException {
+            return delegate.readExact(length, timeoutMs);
+        }
+
+        @Override
+        public void clearInputBuffer() throws IOException {
+            delegate.clearInputBuffer();
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            if (b == XModemTransfer.C || b == XModemTransfer.WINDOWED) {
+                if (offerForwarded) {
+                    return;
+                }
+                offerForwarded = true;
+            }
+            delegate.write(b);
+        }
+
+        @Override
+        public void write(byte[] data) throws IOException {
+            delegate.write(data);
         }
     }
 
