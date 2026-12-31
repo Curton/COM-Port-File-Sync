@@ -61,6 +61,13 @@ jobs:
         path: target/surefire-reports/
         if-no-files-found: ignore
 
+  link-lab:
+    name: link-lab
+    # Version tags only: main pushes run the same suite through link-lab.yml. Keeping it
+    # here lets the release job require the e2e matrix and the unit-test matrix together.
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/link-lab-suite.yml
+
   build:
     runs-on: ubuntu-24.04
     needs: test
@@ -107,11 +114,32 @@ jobs:
         done
         echo "::error::No release jar found after 3 retries"
         exit 1
-    - name: Create Release
+    - name: Upload release jar
       if: startsWith(github.ref, 'refs/tags/')
+      uses: actions/upload-artifact@v7
+      with:
+        name: release-jar
+        path: target/com-file-sync-*.jar
+        if-no-files-found: error
+
+  release:
+    name: Release
+    # Published only after the unit-test matrix, the link-lab e2e matrix and the build
+    # have all succeeded for this tag.
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [test, link-lab, build]
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Download release jar
+      uses: actions/download-artifact@v8
+      with:
+        name: release-jar
+        path: dist
+    - name: Create Release
       uses: softprops/action-gh-release@v2
       with:
-        files: target/com-file-sync-*.jar
+        files: dist/com-file-sync-*.jar
         generate_release_notes: true
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
