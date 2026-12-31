@@ -16,7 +16,9 @@ permissions:
 
 env:
   # Shared GitHub runner IPs occasionally hit Maven Central HTTP 429 while resolving
-  # plugins/dependencies. Retry inside Maven (wagon) and again at the shell level.
+  # plugins/dependencies. Resolve through the GCS mirror (.github/maven-settings.xml) and
+  # keep wagon + shell retries on top.
+  MAVEN_SETTINGS: ${{ github.workspace }}/.github/maven-settings.xml
   MAVEN_RETRY_ARGS: -B -ntp -Dmaven.wagon.http.retryHandler.count=6 -Dmaven.wagon.http.retryHandler.retryInterval=3000
 
 jobs:
@@ -42,7 +44,7 @@ jobs:
       run: |
         for attempt in 1 2 3; do
           echo "::notice::mvn test attempt ${attempt}/3"
-          if mvn $MAVEN_RETRY_ARGS test --file pom.xml; then
+          if mvn $MAVEN_RETRY_ARGS -s "$MAVEN_SETTINGS" test --file pom.xml; then
             exit 0
           fi
           if [ "$attempt" -lt 3 ]; then
@@ -78,7 +80,7 @@ jobs:
       run: |
         for attempt in 1 2 3; do
           echo "::notice::mvn package attempt ${attempt}/3"
-          if mvn $MAVEN_RETRY_ARGS clean package --file pom.xml -DskipTests; then
+          if mvn $MAVEN_RETRY_ARGS -s "$MAVEN_SETTINGS" clean package --file pom.xml -DskipTests; then
             exit 0
           fi
           if [ "$attempt" -lt 3 ]; then
@@ -100,7 +102,7 @@ jobs:
             exit 0
           fi
           echo "::warning::Release jar missing, retrying mvn package (attempt ${attempt}/3)"
-          mvn $MAVEN_RETRY_ARGS clean package --file pom.xml -DskipTests || true
+          mvn $MAVEN_RETRY_ARGS -s "$MAVEN_SETTINGS" clean package --file pom.xml -DskipTests || true
           sleep $((attempt * 30))
         done
         echo "::error::No release jar found after 3 retries"

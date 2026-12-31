@@ -17,7 +17,9 @@ on:
   workflow_dispatch:
 
 env:
-  # Same Maven Central 429 mitigation as maven.yml: shared runner IPs get throttled.
+  # Same Maven Central 429 mitigation as maven.yml: shared runner IPs get throttled, so
+  # resolve through the GCS mirror (.github/maven-settings.xml) with wagon retries on top.
+  MAVEN_SETTINGS: ${{ github.workspace }}/.github/maven-settings.xml
   MAVEN_RETRY_ARGS: -B -ntp -Dmaven.wagon.http.retryHandler.count=6 -Dmaven.wagon.http.retryHandler.retryInterval=3000
 
 jobs:
@@ -41,7 +43,7 @@ jobs:
     - name: Run link-lab tests (wire model + two-ended e2e)
       working-directory: tools/link-lab
       shell: bash
-      run: mvn $MAVEN_RETRY_ARGS test -Pe2e
+      run: mvn $MAVEN_RETRY_ARGS -s "$MAVEN_SETTINGS" test -Pe2e
     - name: Upload test reports
       if: failure()
       uses: actions/upload-artifact@v7

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  CI-only Maven settings: route central through Google's GCS mirror of Maven Central.
+
+  GitHub-hosted runners share IP ranges and frequently hit HTTP 429 from
+  repo.maven.apache.org while resolving plugins/dependencies, which fails a job
+  before any test runs. The GCS mirror serves the same artifacts from a different
+  origin, so the shared-runner throttle does not apply. Local builds keep using
+  their own ~/.m2/settings.xml; this file is passed explicitly with -s by the
+  workflows.
+-->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+  <mirrors>
+    <mirror>
+      <id>google-maven-central</id>
+      <name>Google Cloud Storage mirror of Maven Central</name>
+      <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+      <mirrorOf>central</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>
