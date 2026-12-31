@@ -22,4 +22,9 @@ public final class AppLocations {
     public static File logsDir() {
         return new File(dataDir(), "logs");
     }
+
+    /** Lock file held by the active GUI instance to prevent multiple windows. */
+    public static File lockFile() {
+        return new File(dataDir(), "app.lock");
+    }
 }

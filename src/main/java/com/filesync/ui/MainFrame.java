@@ -24,6 +24,8 @@ import javax.swing.WindowConstants;
  * operations to specialized controllers.
  */
 public class MainFrame extends JFrame {
+    public static final String TITLE_PREFIX = "COM Port File Sync v";
+
     private final SettingsManager settings;
     private final SerialPortManager serialPort;
     private final FileSyncManager syncManager;
@@ -121,7 +123,7 @@ public class MainFrame extends JFrame {
                 new DragDropController(mainPanel, components, syncManager, state, logController);
 
         String appVersion = AppVersion.get();
-        setTitle("COM Port File Sync v" + appVersion);
+        setTitle(TITLE_PREFIX + appVersion);
         setDefaultCloseOperation(WindowConstants.EXIT_ON_CLOSE);
         setContentPane(mainPanel);
         components.configureFrame(this);
